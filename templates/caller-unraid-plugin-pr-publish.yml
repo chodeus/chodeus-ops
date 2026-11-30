@@ -18,11 +18,12 @@ concurrency:
 jobs:
   publish:
     if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
-    # The called workflow can use at most what this job grants: releases, the comment, the artifact.
+    # The called workflow can use at most what this job grants: releases, the comment, the artifact, the label presses.
     permissions:
       contents: write
       pull-requests: write
       actions: read
+      issues: read
     # Pin to a reviewed chodeus-ops commit.
     uses: chodeus/chodeus-ops/.github/workflows/unraid-plugin-pr-publish.yml@f2a43b46d158b76831c8e8e63126b22baef761bb # main
     with:
