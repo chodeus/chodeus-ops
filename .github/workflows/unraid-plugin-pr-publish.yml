@@ -1,7 +1,7 @@
 name: Reusable — Unraid plugin PR publish
 
 # Runs on the repository's own code with a write token and never checks out pull request code: publishes the
-# "PR build" artifact as pr-<number>-<version>, verifies what a server fetches, updates one comment, drops the label.
+# "PR build" run a maintainer's label press started as pr-<number>-<version>, verifies what a server fetches, updates one comment.
 
 on:
   workflow_call:
@@ -23,7 +23,7 @@ on:
         required: true
         type: string
       label:
-        description: 'Label a maintainer adds to ask for a build; removed after publishing.'
+        description: 'Label a maintainer adds to ask for a build; the run of its latest press takes it off.'
         type: string
         default: test-build
       plg_file:
@@ -40,9 +40,10 @@ env:
   HEAD: ${{ inputs.head_owner }}:${{ inputs.head_branch }}
   HEAD_SHA: ${{ inputs.head_sha }}
   LABEL: ${{ inputs.label }}
-  TRIGGERED_BY: ${{ github.event.workflow_run.triggering_actor.login }}
   PLG_PATH: ${{ inputs.plg_file }}
   MARKER: '<!-- pr-build -->'
+  # the label's presses as "<time> <presser>", read by the Find and label steps
+  PRESSES: '.[] | select(.event == "labeled" and .label.name == env.LABEL) | "\(.created_at) \(.actor.login)"'
 
 jobs:
   publish:
@@ -51,32 +52,85 @@ jobs:
       contents: write
       pull-requests: write
       actions: read
+      issues: read
     steps:
       - name: Find the labelled pull request this build belongs to
         id: pr
+        env:
+          # who first started the run: a re-run keeps it, so a re-run is judged on its first starter's press
+          RUN_ACTOR: ${{ github.event.workflow_run.actor.login }}
+          RUN_CREATED: ${{ github.event.workflow_run.created_at }}
+          CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
+          RUN_WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
+          HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
+          HEAD_BRANCH: ${{ inputs.head_branch }}
         run: |
           set -euo pipefail
           [[ "$RUN_ID" =~ ^[0-9]+$ ]] || { echo "::error::run_id must be a number (got '$RUN_ID')"; exit 1; }
           [[ "$LABEL" =~ ^[A-Za-z0-9._-]+$ ]] || { echo "::error::label must be a plain name (got '$LABEL')"; exit 1; }
+          # the gate reads the run from the caller's workflow_run event, so run_id must be that event's run
+          [ "$EVENT_RUN_ID" = "$RUN_ID" ] && [[ "$RUN_WORKFLOW" =~ ^[0-9]+$ ]] && [ -n "$RUN_ACTOR" ] && [ -n "$RUN_CREATED" ] \
+            || { echo "::error::call this from PR build's workflow_run event with run_id set to that run (got run_id $RUN_ID, event run '$EVENT_RUN_ID')"; exit 1; }
           # gh encodes the fields; a branch name may hold & # + and would split a hand-built query
-          number=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f per_page=100 -f head="$HEAD" \
-            --jq "map(select(.head.sha == \"$HEAD_SHA\")) | .[0].number")
-          if [ -z "$number" ] || [ "$number" = "null" ]; then
-            echo "No open pull request at $HEAD ${HEAD_SHA::7}; nothing to publish."
-            exit 0
-          fi
+          open=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f per_page=100 -f head="$HEAD")
           # the label is the maintainer's go; checked here too because this is the privileged job
-          if ! gh api "repos/$GITHUB_REPOSITORY/pulls/$number" --jq '.labels[].name' | grep -qx -- "$LABEL"; then
-            echo "Pull request #$number does not carry the $LABEL label; nothing to publish."
+          labelled=$(jq -r --arg l "$LABEL" '.[] | select(any(.labels[]; .name == $l)) | "\(.number):\(.head.sha)"' <<<"$open")
+          if [ -z "$labelled" ]; then
+            echo "No open pull request at $HEAD carries the $LABEL label; nothing to publish."
             exit 0
           fi
-          # A PR's own workflow can run on a push while the label is on; only a maintainer's run is the go.
-          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$TRIGGERED_BY/permission" --jq .permission 2>/dev/null || true)
-          case "$permission" in
-            admin|write) ;;
-            *) echo "This run was started by '$TRIGGERED_BY', who cannot ask for a test build; nothing to publish."; exit 0 ;;
-          esac
+          # the pull request's own copy of PR build runs, on any event it names: the go is a run its starter's press began.
+          # One head can be open against two bases: the run is judged as a build of the one its starter pressed last
+          own="" number="" tip="" presses=""
+          for pr in $labelled; do
+            # unreadable, no press can be told apart, so the run is noted and the label comes off
+            p=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/${pr%%:*}/events?per_page=100" --jq "$PRESSES") \
+              || { printf '%s\n' "number=${pr%%:*}" unlabel=true >> "$GITHUB_OUTPUT"; exit 1; }
+            p=$(sort <<<"$p")
+            # a run is created after its press; both times are UTC in one format, so they compare as text
+            o=$(awk -v a="$RUN_ACTOR" -v c="$RUN_CREATED" '$2 == a && $1 <= c' <<<"$p" | tail -n 1)
+            if [[ "$o" > "$own" ]]; then own=$o number=${pr%%:*} tip=${pr#*:} presses=$p; fi
+          done
+          # a run its starter never pressed for, such as a contributor's push, leaves the comment and the label alone
+          if [ -z "$own" ]; then
+            echo "$RUN_ACTOR did not press the $LABEL label before this run; nothing to publish."
+            exit 0
+          fi
+          # from here on, a refusal or a failed lookup still updates the comment
           echo "number=$number" >> "$GITHUB_OUTPUT"
+          refuse() { echo "refused=$1" >> "$GITHUB_OUTPUT"; echo "::error::Not published: $1."; exit 1; }
+          pressed=${own%% *}
+          age=$(( $(date -d "$RUN_CREATED" +%s) - $(date -d "$pressed" +%s) ))
+          # every open pull request from one head is at its tip: another tip means commits pushed since this build
+          moved=""
+          [ "$tip" = "$HEAD_SHA" ] || moved=$tip
+          # from here on the label comes off only for a run that is, or may be, its latest press's own;
+          # two presses in one second differ by presser
+          grant() { if [ "$own" = "$(tail -n 1 <<<"$presses")" ]; then printf '%s\n' unlabel=true "press=$own" >> "$GITHUB_OUTPUT"; fi; }
+          # the press's own run is the first one its presser started on this head after it; a later one may build later commits.
+          # Unreadable, this run may be that run: it takes the label off if its press is the latest
+          runs=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$RUN_WORKFLOW/runs" -f actor="$RUN_ACTOR" \
+            -f event=pull_request -f created="$pressed..$RUN_CREATED" -f per_page=100) || { grant; exit 1; }
+          # a run left off the page could be the press's own, whatever order the page is in
+          jq -e '.total_count <= (.workflow_runs | length)' <<<"$runs" >/dev/null || { grant; refuse \
+            "the runs \`$RUN_ACTOR\` started since pressing the \`$LABEL\` label do not fit on one page, so the first one is not known"; }
+          since=$(jq -c --arg a "$RUN_ACTOR" --arg r "$HEAD_REPO" --arg b "$HEAD_BRANCH" '[.workflow_runs[]
+            | select(.actor.login == $a and .head_repository.full_name == $r and .head_branch == $b)]' <<<"$runs")
+          # the pull request's copy decides which run skips, so with runs on two commits the pressed one is not known
+          jq -e --arg sha "$HEAD_SHA" 'all(.head_sha == $sha)' <<<"$since" >/dev/null || { grant; refuse \
+            "\`$RUN_ACTOR\` started runs on more than one commit after pressing the \`$LABEL\` label, so the pressed commit is not known"; }
+          first=$(jq -r 'map(select(.conclusion != "skipped")) | min_by(.id) | .id' <<<"$since")
+          [ "$first" = "$RUN_ID" ] || refuse "it is not the first run \`$RUN_ACTOR\` started after pressing the \`$LABEL\` label"
+          # first, but created over 5 minutes after the press, it may be another event's run: refused, and as no other run
+          # came first, it takes the label off if its press is the latest
+          [ "$age" -le 300 ] || { grant; refuse "no press of the \`$LABEL\` label by \`$RUN_ACTOR\` in the 5 minutes before this run was created"; }
+          grant
+          permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$RUN_ACTOR/permission" --jq .permission)
+          [[ "$permission" == admin || "$permission" == write ]] \
+            || refuse "the \`$LABEL\` label was added by \`$RUN_ACTOR\`, who cannot ask for a test build"
+          [ -z "$moved" ] || refuse "the pull request has moved on to ${moved::7} since"
+          [ "$CONCLUSION" = success ] || refuse "the build ended as \`$CONCLUSION\`"
 
       - name: Download the build
         if: steps.pr.outputs.number != ''
@@ -225,6 +279,30 @@ jobs:
             echo "Pull request #$PR closed while publishing; the release was removed again."
           fi
 
+      - name: Take the label off so the next build needs a new go
+        # for a run that is, or may be, its latest press's own, or when the Find step could not read the presses
+        if: always() && steps.pr.outputs.unlabel == 'true'
+        id: label
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+          PRESS: ${{ steps.pr.outputs.press }}
+        run: |
+          # a press since the Find step owns the label now; a press after this read still loses its label
+          if [ -n "$PRESS" ]; then
+            if ! latest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" --jq "$PRESSES"); then
+              echo "::warning::Could not read the $LABEL presses again; taking the label off as the Find step decided."
+            elif [ "$(sort <<<"$latest" | tail -n 1)" != "$PRESS" ]; then
+              echo "The $LABEL label was added again since; it stays for that press's run."
+              exit 0
+            fi
+          fi
+          # someone may have taken it off meanwhile: that 404 is the outcome wanted, any other error is not
+          if ! err=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels/$LABEL" -X DELETE 2>&1 >/dev/null); then
+            [[ "$err" == *"(HTTP 404)"* ]] || { echo "$err" >&2; exit 1; }
+            echo "The $LABEL label was already off."
+          fi
+          echo "off=true" >> "$GITHUB_OUTPUT"
+
       - name: Update the pull request comment
         # also on failure: a workflow_run job is not a check on the pull request, so this is where a maintainer sees it
         if: always() && steps.pr.outputs.number != ''
@@ -234,15 +312,22 @@ jobs:
           INSTALL_URL: ${{ steps.publish.outputs.install_url }}
           VERIFIED: ${{ steps.verify.outcome == 'success' }}
           CLOSED: ${{ steps.closed.outputs.closed == 'true' }}
+          REFUSED: ${{ steps.pr.outputs.refused }}
+          LABEL_OFF: ${{ steps.label.outputs.off == 'true' }}
         run: |
           set -euo pipefail
           run_url="https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
+          logs="[build log]($run_url), [publish log](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
+          # says what the label step did
+          next() { if [ "$LABEL_OFF" = true ]; then echo "$1"; else echo "The \`$LABEL\` label is still on; if no new build follows, remove it and add it again."; fi; }
           if [ "$CLOSED" = true ]; then
             body=$(printf '%s\n' "$MARKER" "The test build for this pull request has been removed.")
           elif [ "$VERIFIED" = true ]; then
-            body=$(printf '%s\n' "$MARKER" "Test build \`$VERSION\` of ${HEAD_SHA::7} ([build log]($run_url)). Install from Plugins, Install Plugin, with this URL:" "" '```' "$INSTALL_URL" '```' "" "It installs over the current release and the next real release supersedes it. Add the \`$LABEL\` label again for a new build.")
+            body=$(printf '%s\n' "$MARKER" "Test build \`$VERSION\` of ${HEAD_SHA::7} ([build log]($run_url)). Install from Plugins, Install Plugin, with this URL:" "" '```' "$INSTALL_URL" '```' "" "It installs over the current release and the next real release supersedes it. $(next "Add the \`$LABEL\` label again for a new build.")")
+          elif [ -n "$REFUSED" ]; then
+            body=$(printf '%s\n' "$MARKER" "The build of ${HEAD_SHA::7} was not published: $REFUSED ($logs). $(next "A maintainer can check its commits and add the \`$LABEL\` label again.")")
           else
-            body=$(printf '%s\n' "$MARKER" "The build of ${HEAD_SHA::7} was not published ([build log]($run_url), [publish log](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)). Add the \`$LABEL\` label again to retry.")
+            body=$(printf '%s\n' "$MARKER" "The build of ${HEAD_SHA::7} was not published ($logs). $(next "Add the \`$LABEL\` label again to retry.")")
           fi
           id=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/comments?per_page=100" \
             --jq ".[] | select(.user.login == \"github-actions[bot]\" and (.body | startswith(\"$MARKER\"))) | .id" | head -n 1)
@@ -250,15 +335,4 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/issues/comments/$id" -X PATCH -f body="$body" >/dev/null
           else
             gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -X POST -f body="$body" >/dev/null
-          fi
-
-      - name: Take the label off so the next build needs a new go
-        if: always() && steps.pr.outputs.number != ''
-        env:
-          PR: ${{ steps.pr.outputs.number }}
-        run: |
-          # someone may have taken it off meanwhile: that 404 is the outcome wanted, any other error is not
-          if ! err=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels/$LABEL" -X DELETE 2>&1 >/dev/null); then
-            [[ "$err" == *"(HTTP 404)"* ]] || { echo "$err" >&2; exit 1; }
-            echo "The $LABEL label was already off."
           fi
