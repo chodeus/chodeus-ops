@@ -11,10 +11,6 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: pr-publish-${{ github.event.workflow_run.head_repository.owner.login }}-${{ github.event.workflow_run.head_branch }}
-  cancel-in-progress: false
-
 jobs:
   publish:
     # every finished build comes in so the Find step can note it, but another label's (skipped) and one not run yet
@@ -30,7 +26,7 @@ jobs:
       actions: read
       issues: read
     # Pin to a reviewed chodeus-ops commit.
-    uses: chodeus/chodeus-ops/.github/workflows/unraid-plugin-pr-publish.yml@4fd9c36fd1a836a965e416f45275cfdeee05a7a9 # main
+    uses: chodeus/chodeus-ops/.github/workflows/unraid-plugin-pr-publish.yml@REPLACE_WITH_REVIEWED_SHA
     with:
       run_id: ${{ github.event.workflow_run.id }}
       head_owner: ${{ github.event.workflow_run.head_repository.owner.login }}

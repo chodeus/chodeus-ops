@@ -43,6 +43,11 @@ env:
 jobs:
   build:
     runs-on: ubuntu-latest
+    # one build per pull request at a time; named apart from the callers' old workflow-level group, since one name at
+    # both levels deadlocks
+    concurrency:
+      group: unraid-plugin-pr-build-${{ inputs.pr_number }}
+      cancel-in-progress: false
     permissions:
       contents: read
     outputs:
