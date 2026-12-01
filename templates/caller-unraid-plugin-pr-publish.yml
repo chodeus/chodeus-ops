@@ -17,7 +17,10 @@ concurrency:
 
 jobs:
   publish:
-    if: github.event.workflow_run.event == 'pull_request' && github.event.workflow_run.conclusion == 'success'
+    # failed, cancelled and timed-out builds come in too, so the Find step can note them; action_required has not run yet
+    if: >-
+      github.event.workflow_run.event == 'pull_request'
+      && contains(fromJSON('["success", "failure", "cancelled", "timed_out"]'), github.event.workflow_run.conclusion)
     # The called workflow can use at most what this job grants: releases, the comment, the artifact, the label presses.
     permissions:
       contents: write

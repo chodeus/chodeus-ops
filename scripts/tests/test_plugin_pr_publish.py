@@ -4,6 +4,7 @@ import os
 import re
 import shutil
 import subprocess
+from fnmatch import fnmatch
 from pathlib import Path
 
 import pytest
@@ -101,14 +102,16 @@ class Stub:
         self.write("issues/7/events", rows)
 
     def runs(self, *specs):
-        """PR build's runs, as id/login/HH:MM:SS[/conclusion[/branch[/head repo]]][#head sha], newest first."""
+        """PR build's runs, as id/login/HH:MM:SS[/conclusion or running[/branch[/head repo]]][#head sha], newest first."""
         rows = []
         for spec in specs:
             run, _, sha = spec.partition("#")
             f = run.split("/") + [None] * 3
+            running = f[3] == "running"
             rows.append({"id": int(f[0]), "event": "pull_request", "head_branch": f[4] or "b", "head_sha": sha or SHA,
                          "head_repository": {"full_name": f[5] or "fork/r"}, "actor": {"login": f[1]},
-                         "created_at": f"2026-11-27T{f[2]}Z", "status": "completed", "conclusion": f[3] or "success"})
+                         "created_at": f"2026-11-27T{f[2]}Z", "status": "in_progress" if running else "completed",
+                         "conclusion": None if running else f[3] or "success"})
         rows.sort(key=lambda r: -r["id"])
         self.write(f"actions/workflows/{WF}/runs", {"total_count": len(rows), "workflow_runs": rows})
         self.runs_set = True
@@ -163,6 +166,19 @@ def test_the_presses_are_readable_and_the_caller_template_grants_that():
     assert yaml.safe_load(TEMPLATE.read_text())["jobs"]["publish"]["permissions"]["issues"] == "read"
 
 
+def test_the_caller_template_passes_on_successful_failed_cancelled_and_timed_out_builds():
+    assert yaml.safe_load(TEMPLATE.read_text())["jobs"]["publish"]["if"] == (
+        "github.event.workflow_run.event == 'pull_request' && contains(fromJSON("
+        "'[\"success\", \"failure\", \"cancelled\", \"timed_out\"]'), github.event.workflow_run.conclusion)")
+
+
+def test_ci_runs_these_tests_when_a_file_they_read_changes():
+    on = yaml.safe_load((ROOT / ".github/workflows/scripts-tests.yml").read_text())[True]
+    for event in ("push", "pull_request"):
+        for path in (WORKFLOW, TEMPLATE, ROOT / ".github/workflows/scripts-tests.yml"):
+            assert any(fnmatch(str(path.relative_to(ROOT)), p) for p in on[event]["paths"]), (event, path.name)
+
+
 def test_the_press_run_is_published_and_takes_the_label_off(gh):
     gh.labelled("labeled:test-build:m@01:00:00")
     gh.role("m", "write")
@@ -170,17 +186,20 @@ def test_the_press_run_is_published_and_takes_the_label_off(gh):
     assert gh.pressed == "2026-11-27T01:00:00Z"
 
 
-def test_a_contributors_run_after_the_press_is_refused_and_leaves_the_label(gh):
-    gh.labelled("labeled:test-build:m@01:00:00", "head_ref_force_pushed:c@01:02:00")
+@pytest.mark.parametrize("actor, head, conclusion", [("c", SHA, "success"), ("c", OTHER, "success"),
+                                                     ("c", SHA, "failure"), ("k", SHA, "success")],
+                         ids=["a contributor", "the head moved on", "a failed run", "a maintainer"])
+def test_a_run_its_starter_never_pressed_for_leaves_the_comment_and_the_label(gh, actor, head, conclusion):
+    gh.labelled("labeled:test-build:m@01:00:00", f"head_ref_force_pushed:{actor}@01:02:00", head=head)
     gh.role("m", "write")
     gh.role("c", "read")
-    assert gh.find("c", "01:02:01") == (1, kept(NOPRESS.format("c")))
-    assert "::error::Not published: no press of the `test-build` label by `c`" in gh.log
-    assert gh.pressed == ""
+    gh.role("k", "write")
+    assert gh.find(actor, "01:02:01", conclusion=conclusion) == (0, [])
+    assert f"{actor} did not press the test-build label before this run; nothing to publish." in gh.log
 
 
-@pytest.mark.parametrize("at, want", [("01:05:00", (0, PUB)), ("01:05:01", (1, kept(NOPRESS.format("m")))),
-                                      ("01:00:00", (0, PUB)), ("00:59:59", (1, kept(NOPRESS.format("m"))))])
+@pytest.mark.parametrize("at, want", [("01:05:00", (0, PUB)), ("01:05:01", (1, refused(NOPRESS.format("m")))),
+                                      ("01:00:00", (0, PUB)), ("00:59:59", (0, []))])
 def test_a_run_counts_from_its_press_second_to_300_s_after(gh, at, want):
     gh.labelled("labeled:test-build:m@01:00:00")
     gh.role("m", "write")
@@ -198,6 +217,39 @@ def test_a_newer_press_by_another_maintainer_keeps_the_label_for_its_run(gh):
     gh.labelled("labeled:test-build:m@01:00:00", "labeled:test-build:k@01:00:30")
     gh.role("m", "write")
     assert gh.find("m", "01:00:04") == (0, ["number=7"])
+
+
+@pytest.mark.parametrize("events, runs, want", [
+    (["labeled:test-build:m@01:00:00"], ["900/m/01:06:00"], refused(NOPRESS.format("m"))),
+    (["labeled:test-build:m@01:00:00"], ["899/m/01:00:04/running", "900/m/01:06:00"], kept(NOTFIRST.format("m"))),
+    (["labeled:test-build:m@01:00:00", "labeled:test-build:k@01:05:30"], ["900/m/01:06:00"],
+     kept(NOPRESS.format("m"))),
+], ids=["no run came first", "the press run is still building", "a newer press"])
+def test_a_run_over_5_minutes_after_the_press_is_refused_and_only_a_first_run_takes_the_label_off(gh, events, runs, want):
+    gh.labelled(*events)
+    gh.role("m", "write")
+    gh.runs(*runs)
+    assert gh.find("m", "01:06:00") == (1, want)
+
+
+def test_two_presses_in_one_second_only_one_run_takes_the_label_off(gh):
+    gh.labelled("labeled:test-build:m@01:00:00", "labeled:test-build:k@01:00:00")
+    gh.role("m", "write")
+    gh.role("k", "write")
+    gh.runs("899/k/01:00:03", "900/m/01:00:04")
+    assert gh.find("m", "01:00:04") == (0, PUB)
+    assert gh.find("k", "01:00:03", run_id=899) == (0, ["number=7"])
+
+
+@pytest.mark.parametrize("head, want", [(SHA, (0, PUB)), (OTHER, (1, refused("refused=the pull request has moved on to fedcba9 since")))],
+                         ids=["at the head", "the head moved on"])
+def test_two_pull_requests_from_one_head_the_labelled_one_is_judged(gh, head, want):
+    gh.labelled("labeled:test-build:m@01:00:00", head=head)
+    gh.role("m", "write")
+    gh.write("pulls", [{"number": 8, "head": {"sha": head}, "labels": []},
+                       {"number": 7, "head": {"sha": head}, "labels": [{"name": "test-build"}]}])
+    gh.write("pulls/8", {"state": "open", "labels": []})
+    assert gh.find("m", "01:00:04") == want
 
 
 def test_pressed_again_within_5_minutes_the_latest_press_is_named(gh):
@@ -219,7 +271,7 @@ def test_pressed_again_within_seconds_the_cancelled_first_run_is_noted_and_leave
 def test_another_labels_press_is_no_go(gh):
     gh.labelled("labeled:test-build:m@00:30:00", "labeled:bug:m@01:00:00")
     gh.role("m", "write")
-    assert gh.find("m", "01:00:03") == (1, kept(NOPRESS.format("m")))
+    assert gh.find("m", "01:00:03") == (1, refused(NOPRESS.format("m")))
 
 
 @pytest.mark.parametrize("runs, run_id, want", [
@@ -291,12 +343,6 @@ def test_the_press_build_that_did_not_succeed_is_noted_and_takes_the_label_off(g
     gh.labelled("labeled:test-build:m@01:00:00")
     gh.role("m", "write")
     assert gh.find("m", "01:00:04", conclusion=conclusion) == (1, refused(f"refused=the build ended as `{conclusion}`"))
-
-
-def test_a_failed_run_no_press_started_notes_the_gates_reason(gh):
-    gh.labelled("labeled:test-build:m@01:00:00")
-    gh.role("c", "read")
-    assert gh.find("c", "01:02:01", conclusion="failure") == (1, kept(NOPRESS.format("c")))
 
 
 @pytest.mark.parametrize("endpoint, events, want, pressed", [

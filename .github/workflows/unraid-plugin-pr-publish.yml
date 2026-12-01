@@ -72,7 +72,9 @@ jobs:
             || { echo "::error::call this from PR build's workflow_run event with run_id set to that run (got run_id $RUN_ID, event run '$EVENT_RUN_ID')"; exit 1; }
           # gh encodes the fields; a branch name may hold & # + and would split a hand-built query
           open=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f per_page=100 -f head="$HEAD")
-          number=$(jq -r --arg sha "$HEAD_SHA" 'map(select(.head.sha == $sha)) | .[0].number // empty' <<<"$open")
+          # one head can be open against two bases: the labelled one is the one a press asked to build
+          number=$(jq -r --arg sha "$HEAD_SHA" --arg l "$LABEL" \
+            'map(select(.head.sha == $sha)) | map(select(any(.labels[]; .name == $l))) + . | .[0].number // empty' <<<"$open")
           moved=""
           if [ -z "$number" ]; then
             # commits pushed since this build: it is refused below, so the pull request is noted
@@ -91,26 +93,31 @@ jobs:
             echo "Pull request #$number does not carry the $LABEL label; nothing to publish."
             exit 0
           fi
+          # the pull request's own copy of PR build runs, on any event it names: the go is a run its starter's press began.
+          # Unreadable, no press can be told apart, so the run is noted and the label comes off
+          presses=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$number/events?per_page=100" \
+            --jq ".[] | select(.event == \"labeled\" and .label.name == \"$LABEL\") | \"\(.created_at) \(.actor.login)\"") \
+            || { printf '%s\n' "number=$number" unlabel=true >> "$GITHUB_OUTPUT"; exit 1; }
+          presses=$(sort <<<"$presses")
+          created=$(date -d "$RUN_CREATED" +%s)
+          own="" age=0
+          while read -r at by; do
+            [ "$by" = "$RUN_ACTOR" ] || continue
+            secs=$((created - $(date -d "$at" +%s)))
+            # a run is created after its press: the latest press by its starter before it
+            if [ "$secs" -ge 0 ]; then own="$at $by" age=$secs; fi
+          done <<<"$presses"
+          # a run its starter never pressed for, such as a contributor's push, leaves the comment and the label alone
+          if [ -z "$own" ]; then
+            echo "$RUN_ACTOR did not press the $LABEL label before this run; nothing to publish."
+            exit 0
+          fi
           # from here on, a refusal or a failed lookup still updates the comment
           echo "number=$number" >> "$GITHUB_OUTPUT"
           refuse() { echo "refused=$1" >> "$GITHUB_OUTPUT"; echo "::error::Not published: $1."; exit 1; }
-          # the pull request's own copy of PR build runs, on any event it names: the go is a run its starter's press began.
-          # Unreadable, no press can be told apart, so the label comes off
-          presses=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$number/events?per_page=100" \
-            --jq ".[] | select(.event == \"labeled\" and .label.name == \"$LABEL\") | \"\(.created_at) \(.actor.login)\"") \
-            || { echo "unlabel=true" >> "$GITHUB_OUTPUT"; exit 1; }
-          created=$(date -d "$RUN_CREATED" +%s)
-          pressed=""
-          while read -r at by; do
-            [ "$by" = "$RUN_ACTOR" ] || continue
-            age=$((created - $(date -d "$at" +%s)))
-            # a run is created after its press: the latest press by its starter up to 5 minutes before
-            if [ "$age" -ge 0 ] && [ "$age" -le 300 ]; then pressed=$at; fi
-          done <<<"$presses"
-          latest=$(sort <<<"$presses" | tail -n 1 | cut -d' ' -f1)
-          # from here on only the latest press's own run takes the label off
-          grant() { if [ "$pressed" = "$latest" ]; then printf '%s\n' unlabel=true "pressed=$pressed" >> "$GITHUB_OUTPUT"; fi; }
-          [ -n "$pressed" ] || refuse "no press of the \`$LABEL\` label by \`$RUN_ACTOR\` in the 5 minutes before this run was created"
+          pressed=${own%% *}
+          # from here on only the latest press's own run takes the label off; two presses in one second differ by presser
+          grant() { if [ "$own" = "$(tail -n 1 <<<"$presses")" ]; then printf '%s\n' unlabel=true "pressed=$pressed" >> "$GITHUB_OUTPUT"; fi; }
           # the press's own run is the first one its presser started on this head after it; a later one may build later commits.
           # Unreadable, this run may be that run: it takes the label off if its press is the latest
           runs=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$RUN_WORKFLOW/runs" -f actor="$RUN_ACTOR" \
@@ -125,6 +132,9 @@ jobs:
             "\`$RUN_ACTOR\` started runs on more than one commit after pressing the \`$LABEL\` label, so the pressed commit is not known"; }
           first=$(jq -r 'map(select(.conclusion != "skipped")) | min_by(.id) | .id' <<<"$since")
           [ "$first" = "$RUN_ID" ] || refuse "it is not the first run \`$RUN_ACTOR\` started after pressing the \`$LABEL\` label"
+          # first, but created over 5 minutes after the press, it may be another event's run: refused, and as no other run
+          # came first, it takes the label off if its press is the latest
+          [ "$age" -le 300 ] || { grant; refuse "no press of the \`$LABEL\` label by \`$RUN_ACTOR\` in the 5 minutes before this run was created"; }
           grant
           permission=$(gh api "repos/$GITHUB_REPOSITORY/collaborators/$RUN_ACTOR/permission" --jq .permission)
           [[ "$permission" == admin || "$permission" == write ]] \
