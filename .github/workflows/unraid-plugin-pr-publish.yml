@@ -48,10 +48,10 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
-    # one publish per head at a time, up to 100 waiting runs kept where the default keeps only the newest; named apart
-    # from the callers' old workflow-level group, since one name at both levels deadlocks
+    # one publish per head at a time, up to 100 waiting runs kept where the default keeps only the newest;
+    # must differ from any caller-level group name: one name at both levels deadlocks
     concurrency:
-      group: unraid-plugin-pr-publish-${{ inputs.head_owner }}-${{ inputs.head_branch }}
+      group: unraid-plugin-pr-publish-${{ inputs.head_owner }}:${{ inputs.head_branch }}
       queue: max
     permissions:
       contents: write

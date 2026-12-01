@@ -207,7 +207,11 @@ def test_builds_and_publishes_wait_in_the_called_workflows_where_another_labels_
     assert yaml.safe_load(BUILD_WORKFLOW.read_text())["jobs"]["build"]["concurrency"] == {
         "group": "unraid-plugin-pr-build-${{ inputs.pr_number }}", "cancel-in-progress": False}
     assert yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["concurrency"] == {
-        "group": "unraid-plugin-pr-publish-${{ inputs.head_owner }}-${{ inputs.head_branch }}", "queue": "max"}
+        "group": "unraid-plugin-pr-publish-${{ inputs.head_owner }}:${{ inputs.head_branch }}", "queue": "max"}
+
+
+def test_the_open_pull_requests_are_looked_up_by_owner_and_branch():
+    assert yaml.safe_load(WORKFLOW.read_text())["env"]["HEAD"] == "${{ inputs.head_owner }}:${{ inputs.head_branch }}"
 
 
 def test_the_find_step_reads_the_pull_request_from_the_run_name_the_build_caller_sets(gh):

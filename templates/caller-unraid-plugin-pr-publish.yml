@@ -1,5 +1,6 @@
 # Caller that turns a finished "PR build" into a pr-<number>-<version> pre-release, comments the install URL and
 # takes the test-build label off; runs default-branch code only. Mechanics: .github/workflows/unraid-plugin-pr-publish.yml.
+# Needs the run-name of caller-unraid-plugin-pr-build.yml on every branch pull requests target.
 
 name: PR publish
 
