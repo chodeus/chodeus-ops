@@ -17,7 +17,7 @@ jobs:
     # Only the label press builds; the pull request's own build script runs with a read-only token.
     if: github.event.label.name == 'test-build'
     # Pin to a reviewed chodeus-ops commit.
-    uses: chodeus/chodeus-ops/.github/workflows/unraid-plugin-pr-build.yml@REPLACE_WITH_REVIEWED_SHA
+    uses: chodeus/chodeus-ops/.github/workflows/unraid-plugin-pr-build.yml@e4835c3f4745517885687153b442fd2597d2ceec # main
     with:
       plg_file: PLUGIN.plg      # <- your manifest
       pr_number: ${{ github.event.pull_request.number }}
