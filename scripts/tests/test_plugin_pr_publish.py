@@ -67,6 +67,9 @@ def _steps():
     return yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["steps"]
 
 
+LABEL_STEP = "Take the label off so the next build needs a new go"
+
+
 def _step(key, value):
     return next(s for s in _steps() if s.get(key) == value)
 
@@ -126,7 +129,7 @@ class Stub:
         out.write_text("")
         full = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "GH_STATE": str(self.dir),
                 "GITHUB_REPOSITORY": "o/r", "GITHUB_OUTPUT": str(out), "HEAD_SHA": SHA, "LABEL": "test-build",
-                "MARKER": "<!-- pr-build -->", **env}
+                "MARKER": "<!-- pr-build -->", "PRESSES": yaml.safe_load(WORKFLOW.read_text())["env"]["PRESSES"], **env}
         return subprocess.run(["bash", "-c", script], env=full, capture_output=True, text=True)
 
     def find(self, actor, at, run_id=900, conclusion="success", **env):
@@ -140,9 +143,16 @@ class Stub:
                  "HEAD_REPO": "fork/r", "HEAD_BRANCH": "b"}
         p = self.run(_step("id", "pr")["run"], out, **{**event, **env})
         lines = out.read_text().splitlines()
-        self.pressed = next((ln[8:] for ln in lines if ln.startswith("pressed=")), "")
+        self.press = next((ln[6:] for ln in lines if ln.startswith("press=")), "")
         self.log = p.stdout + p.stderr
-        return p.returncode, [ln for ln in lines if not ln.startswith("pressed=")]
+        return p.returncode, [ln for ln in lines if not ln.startswith("press=")]
+
+    def unlabel(self, press):
+        """The label step, after a Find step that named <press>; returns the label writes."""
+        p = self.run(_step("name", LABEL_STEP)["run"], self.dir / "out", PR="7", PRESS=press)
+        self.log = p.stdout + p.stderr
+        calls = self.dir / "calls"
+        return p.returncode, calls.read_text().splitlines() if calls.exists() else []
 
 
 @pytest.fixture
@@ -157,8 +167,9 @@ def test_reads_who_first_started_the_run_from_this_workflows_runs():
 
 
 def test_only_the_run_the_find_step_names_takes_the_label_off():
-    assert _step("name", "Take the label off so the next build needs a new go")["if"] == \
+    assert _step("name", LABEL_STEP)["if"] == \
         "always() && steps.pr.outputs.unlabel == 'true'"
+    assert _step("name", LABEL_STEP)["env"]["PRESS"] == "${{ steps.pr.outputs.press }}"
 
 
 def test_the_presses_are_readable_and_the_caller_template_grants_that():
@@ -183,7 +194,28 @@ def test_the_press_run_is_published_and_takes_the_label_off(gh):
     gh.labelled("labeled:test-build:m@01:00:00")
     gh.role("m", "write")
     assert gh.find("m", "01:00:04") == (0, PUB)
-    assert gh.pressed == "2026-11-27T01:00:00Z"
+    assert gh.press == "2026-11-27T01:00:00Z m"
+    assert gh.unlabel(gh.press) == (0, ["DELETE issues/7/labels/test-build "])
+
+
+@pytest.mark.parametrize("events, fail, want", [
+    (["labeled:test-build:m@01:00:00", "unlabeled:test-build:m@01:02:00", "labeled:test-build:m@01:02:05"], False, []),
+    (["labeled:test-build:m@01:00:00", "unlabeled:test-build:k@01:02:00"], False, ["DELETE issues/7/labels/test-build "]),
+    (["labeled:test-build:m@01:00:00", "labeled:test-build:k@01:02:05"], True, ["DELETE issues/7/labels/test-build "]),
+    (["labeled:test-build:m@01:00:00", "labeled:test-build:k@01:00:00"], False, ["DELETE issues/7/labels/test-build "]),
+], ids=["pressed again", "only taken off", "unreadable", "two presses in one second"])
+def test_pressed_again_while_this_run_published_the_label_stays_for_that_press(gh, events, fail, want):
+    gh.labelled(*events)
+    if fail:
+        gh.fail("issues/7/events")
+    assert gh.unlabel("2026-11-27T01:00:00Z m") == (0, want)
+    if not want:
+        assert "The test-build label was added again since; it stays for that press's run." in gh.log
+
+
+def test_a_failed_presses_lookup_takes_the_label_off_without_a_second_read(gh):
+    gh.fail("issues/7/events")
+    assert gh.unlabel("") == (0, ["DELETE issues/7/labels/test-build "])
 
 
 @pytest.mark.parametrize("actor, head, conclusion", [("c", SHA, "success"), ("c", OTHER, "success"),
@@ -252,12 +284,27 @@ def test_two_pull_requests_from_one_head_the_labelled_one_is_judged(gh, head, wa
     assert gh.find("m", "01:00:04") == want
 
 
+def test_two_labelled_pull_requests_from_one_head_the_one_its_starter_pressed_is_judged(gh):
+    gh.labelled("labeled:test-build:m@01:00:00", "labeled:test-build:k@01:01:00")
+    gh.role("m", "write")
+    gh.role("k", "write")
+    names = [{"name": "test-build"}]
+    # newest first, as GitHub lists them; k pressed #8 earlier and #7 last
+    gh.write("pulls", [{"number": 8, "head": {"sha": SHA}, "labels": names},
+                       {"number": 7, "head": {"sha": SHA}, "labels": names}])
+    gh.write("issues/8/events", [{"id": 9, "event": "labeled", "actor": {"login": "k"},
+                                  "created_at": "2026-11-27T00:30:00Z", "label": {"name": "test-build"}}])
+    gh.runs("900/m/01:00:03", "901/k/01:01:03")
+    assert gh.find("m", "01:00:03", run_id=900) == (0, ["number=7"])
+    assert gh.find("k", "01:01:03", run_id=901) == (0, PUB)
+
+
 def test_pressed_again_within_5_minutes_the_latest_press_is_named(gh):
     gh.labelled("labeled:test-build:m@01:00:00", "unlabeled:test-build:m@01:00:20", "labeled:test-build:m@01:00:30")
     gh.role("m", "write")
     gh.runs("899/m/01:00:02/cancelled", "900/m/01:00:32")
     assert gh.find("m", "01:00:32") == (0, PUB)
-    assert gh.pressed == "2026-11-27T01:00:30Z"
+    assert gh.press == "2026-11-27T01:00:30Z m"
 
 
 def test_pressed_again_within_seconds_the_cancelled_first_run_is_noted_and_leaves_the_label(gh):
@@ -280,13 +327,11 @@ def test_another_labels_press_is_no_go(gh):
     (["899/m/01:00:01/skipped", "900/m/01:00:02"], 900, (0, PUB)),
     (["898/m/00:59:59", "899/m/01:00:01/success/other", "900/m/01:00:02"], 900, (0, PUB)),
     (["898/c/01:00:01", "899/m/01:00:01/success/b/other/r", "900/m/01:00:02"], 900, (0, PUB)),
-    # a run this workflow's runs do not list (another workflow named PR build)
-    (["901/m/01:00:02"], 900, (1, kept(NOTFIRST.format("m")))),
     ([f"898/m/00:59:58#{OTHER}", f"899/c/01:00:01#{OTHER}", f"901/m/01:00:09#{OTHER}", "900/m/01:00:04"], 900, (0, PUB)),
     ([f"899/m/01:00:03#{OTHER}", "900/m/01:00:04"], 900, (1, refused(TWO.format("m")))),
     ([*(f"{i}/m/01:00:02/success/other" for i in range(801, 900)), "900/m/01:00:04"], 900, (0, PUB)),
 ], ids=["a later run", "an earlier skipped run", "before the press or another branch",
-        "someone else or another fork's branch", "not listed", "other commits outside the range",
+        "someone else or another fork's branch", "other commits outside the range",
         "an earlier event's run on the old commit", "a full page"])
 def test_the_first_run_its_presser_started_on_this_head_after_the_press(gh, runs, run_id, want):
     gh.labelled("labeled:test-build:m@01:00:00")
@@ -326,7 +371,7 @@ def test_new_commits_and_no_label_is_nothing_to_publish(gh):
     gh.labelled("labeled:test-build:m@01:00:00", head=OTHER, labels=("bug",))
     gh.role("m", "write")
     assert gh.find("m", "01:00:04") == (0, [])
-    assert "No open pull request at fork:b is at 0123456 or carries the test-build label; nothing to publish." in gh.log
+    assert "No open pull request at fork:b carries the test-build label; nothing to publish." in gh.log
 
 
 @pytest.mark.parametrize("permission, want", [
@@ -347,24 +392,23 @@ def test_the_press_build_that_did_not_succeed_is_noted_and_takes_the_label_off(g
 
 @pytest.mark.parametrize("endpoint, events, want, pressed", [
     ("issues/7/events", [], PUB, ""),
-    (f"actions/workflows/{WF}/runs", [], PUB, "2026-11-27T01:00:00Z"),
+    (f"actions/workflows/{WF}/runs", [], PUB, "2026-11-27T01:00:00Z m"),
     (f"actions/workflows/{WF}/runs", ["labeled:test-build:k@01:00:30"], ["number=7"], ""),
-    ("collaborators/m/permission", [], PUB, "2026-11-27T01:00:00Z"),
-    ("pulls/7", [], PUB, ""),
-], ids=["presses", "runs", "runs, with a newer press", "permission", "labels"])
+    ("collaborators/m/permission", [], PUB, "2026-11-27T01:00:00Z m"),
+], ids=["presses", "runs", "runs, with a newer press", "permission"])
 def test_a_failed_lookup_fails_and_is_noted(gh, endpoint, events, want, pressed):
     gh.labelled("labeled:test-build:m@01:00:00", *events)
     gh.role("m", "write")
     gh.fail(endpoint)
     assert gh.find("m", "01:00:04") == (1, want)
-    assert gh.pressed == pressed
+    assert gh.press == pressed
 
 
 def test_no_label_is_nothing_to_publish(gh):
     gh.labelled("labeled:test-build:m@01:00:00", labels=("bug",))
     gh.role("m", "write")
     assert gh.find("m", "01:00:04") == (0, [])
-    assert "Pull request #7 does not carry the test-build label; nothing to publish." in gh.log
+    assert "No open pull request at fork:b carries the test-build label; nothing to publish." in gh.log
 
 
 @pytest.mark.parametrize("env", [{"EVENT_RUN_ID": "901"}, {"RUN_WORKFLOW": ""}, {"RUN_ACTOR": ""}, {"RUN_CREATED": ""}],
@@ -377,7 +421,7 @@ def test_a_call_without_that_runs_workflow_run_event_stops_before_any_lookup(gh,
 
 
 LOGS = "([build log](https://github.com/o/r/actions/runs/900), [publish log](https://github.com/o/r/actions/runs/42))"
-KEPT = "The `test-build` label stays on, left for the run of its latest press."
+KEPT = "The `test-build` label stays on for the run of its latest press; if no build follows, remove it and add it again."
 
 
 @pytest.mark.parametrize("refusal, unlabel, verified, want", [
