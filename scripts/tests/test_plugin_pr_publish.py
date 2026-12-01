@@ -13,6 +13,8 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 WORKFLOW = ROOT / ".github/workflows/unraid-plugin-pr-publish.yml"
 TEMPLATE = ROOT / "templates/caller-unraid-plugin-pr-publish.yml"
+BUILD_WORKFLOW = ROOT / ".github/workflows/unraid-plugin-pr-build.yml"
+BUILD_TEMPLATE = ROOT / "templates/caller-unraid-plugin-pr-build.yml"
 SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER = "fedcba9876543210fedcba9876543210fedcba98"
 WF = "88"
@@ -105,14 +107,17 @@ class Stub:
                          **({"label": {"name": label}} if label else {})})
         self.write("issues/7/events", rows)
 
-    def runs(self, *specs):
-        """PR build's runs, as id/login/HH:MM:SS[/conclusion or running[/branch[/head repo]]][#head sha], newest first."""
+    def runs(self, *specs, prs=None):
+        """PR build's runs, as id/login/HH:MM:SS[/conclusion or running[/branch[/head repo]]][#head sha], newest first;
+        prs maps a run id to its pull request when not #7."""
         rows = []
         for spec in specs:
             run, _, sha = spec.partition("#")
             f = run.split("/") + [None] * 3
             running = f[3] == "running"
-            rows.append({"id": int(f[0]), "event": "pull_request", "head_branch": f[4] or "b", "head_sha": sha or SHA,
+            title = f"PR build #{(prs or {}).get(int(f[0]), 7)}"
+            rows.append({"id": int(f[0]), "event": "pull_request", "display_title": title,
+                         "head_branch": f[4] or "b", "head_sha": sha or SHA,
                          "head_repository": {"full_name": f[5] or "fork/r"}, "actor": {"login": f[1]},
                          "created_at": f"2026-11-27T{f[2]}Z", "status": "in_progress" if running else "completed",
                          "conclusion": None if running else f[3] or "success"})
@@ -143,7 +148,7 @@ class Stub:
             self.runs_set = False
         out = self.dir / "out"
         event = {"HEAD": "fork:b", "RUN_ID": str(run_id), "EVENT_RUN_ID": str(run_id), "RUN_WORKFLOW": WF,
-                 "RUN_ACTOR": actor, "RUN_CREATED": f"2026-11-27T{at}Z", "CONCLUSION": conclusion,
+                 "RUN_ACTOR": actor, "RUN_CREATED": f"2026-11-27T{at}Z", "CONCLUSION": conclusion, "RUN_TITLE": "PR build #7",
                  "HEAD_REPO": "fork/r", "HEAD_BRANCH": "b"}
         p = self.run(_step("id", "pr")["run"], out, **{**event, **env})
         lines = out.read_text().splitlines()
@@ -196,10 +201,31 @@ def test_the_caller_template_passes_every_finished_build_but_skipped_and_waiting
         "  github.event.workflow_run.conclusion)")
 
 
+def test_builds_and_publishes_wait_in_the_called_workflows_where_another_labels_run_never_queues():
+    for template in (TEMPLATE, BUILD_TEMPLATE):
+        assert "concurrency" not in yaml.safe_load(template.read_text()), template.name
+    assert yaml.safe_load(BUILD_WORKFLOW.read_text())["jobs"]["build"]["concurrency"] == {
+        "group": "unraid-plugin-pr-build-${{ inputs.pr_number }}", "cancel-in-progress": False}
+    assert yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["concurrency"] == {
+        "group": "unraid-plugin-pr-publish-${{ inputs.head_owner }}:${{ inputs.head_branch }}", "queue": "max"}
+
+
+def test_the_open_pull_requests_are_looked_up_by_owner_and_branch():
+    assert yaml.safe_load(WORKFLOW.read_text())["env"]["HEAD"] == "${{ inputs.head_owner }}:${{ inputs.head_branch }}"
+
+
+def test_the_find_step_reads_the_pull_request_from_the_run_name_the_build_caller_sets(gh):
+    assert _step("id", "pr")["env"]["RUN_TITLE"] == "${{ github.event.workflow_run.display_title }}"
+    title = yaml.safe_load(BUILD_TEMPLATE.read_text())["run-name"].replace("${{ github.event.pull_request.number }}", "7")
+    gh.labelled("labeled:test-build:m@01:00:00")
+    gh.role("m", "write")
+    assert gh.find("m", "01:00:04", RUN_TITLE=title) == (0, PUB)
+
+
 def test_ci_runs_these_tests_when_a_file_they_read_changes():
     on = yaml.safe_load((ROOT / ".github/workflows/scripts-tests.yml").read_text())[True]
     for event in ("push", "pull_request"):
-        for path in (WORKFLOW, TEMPLATE, ROOT / ".github/workflows/scripts-tests.yml"):
+        for path in (WORKFLOW, TEMPLATE, BUILD_WORKFLOW, BUILD_TEMPLATE, ROOT / ".github/workflows/scripts-tests.yml"):
             assert any(fnmatch(str(path.relative_to(ROOT)), p) for p in on[event]["paths"]), (event, path.name)
 
 
@@ -313,19 +339,41 @@ def test_two_pull_requests_from_one_head_the_labelled_one_is_judged(gh, head, wa
     assert gh.find("m", "01:00:04") == want
 
 
-def test_two_labelled_pull_requests_from_one_head_the_one_its_starter_pressed_is_judged(gh):
-    gh.labelled("labeled:test-build:m@01:00:00", "labeled:test-build:k@01:01:00")
+def test_two_labelled_pull_requests_from_one_head_pressed_seconds_apart_each_run_is_judged_as_its_name_says(gh):
+    # m pressed #8, then #7 two seconds later, before #8's run was created
+    gh.labelled("labeled:test-build:m@01:00:02")
     gh.role("m", "write")
-    gh.role("k", "write")
     names = [{"name": "test-build"}]
-    # newest first, as GitHub lists them; k pressed #8 earlier and #7 last
     gh.write("pulls", [{"number": 8, "head": {"sha": SHA}, "labels": names},
                        {"number": 7, "head": {"sha": SHA}, "labels": names}])
-    gh.write("issues/8/events", [{"id": 9, "event": "labeled", "actor": {"login": "k"},
-                                  "created_at": "2026-11-27T00:30:00Z", "label": {"name": "test-build"}}])
-    gh.runs("900/m/01:00:03", "901/k/01:01:03")
-    assert gh.find("m", "01:00:03", run_id=900) == (0, ["number=7"])
-    assert gh.find("k", "01:01:03", run_id=901) == (0, PUB)
+    gh.write("issues/8/events", [{"id": 9, "event": "labeled", "actor": {"login": "m"},
+                                  "created_at": "2026-11-27T01:00:00Z", "label": {"name": "test-build"}}])
+    gh.runs("900/m/01:00:03", "901/m/01:00:04", prs={900: 8})
+    assert gh.find("m", "01:00:03", run_id=900, RUN_TITLE="PR build #8") == (0, ["number=8", "unlabel=true"])
+    assert gh.find("m", "01:00:04", run_id=901) == (0, PUB)
+
+
+@pytest.mark.parametrize("title", ["Fix the age filter", "", "PR build #", "PR build #07", "PR build #7 ", "PR build #7x",
+                                   "Re: PR build #7", "pr build #7", "PR build 7"])
+def test_a_run_not_named_for_its_pull_request_fails_before_any_lookup(gh, title):
+    gh.labelled("labeled:test-build:m@01:00:00")
+    gh.role("m", "write")
+    gh.fail("pulls")
+    assert gh.find("m", "01:00:04", RUN_TITLE=title) == (1, [])
+    assert "::error::this PR build run is not named 'PR build #<number>'" in gh.log
+
+
+@pytest.mark.parametrize("pulls", [
+    [{"number": 7, "head": {"sha": SHA}, "labels": [{"name": "test-build"}]}],
+    [{"number": 8, "head": {"sha": SHA}, "labels": [{"name": "bug"}]},
+     {"number": 7, "head": {"sha": SHA}, "labels": [{"name": "test-build"}]}],
+], ids=["not open at this head", "without the label"])
+def test_a_run_named_for_another_pull_request_judges_that_one(gh, pulls):
+    gh.labelled("labeled:test-build:m@01:00:00")
+    gh.role("m", "write")
+    gh.write("pulls", pulls)
+    assert gh.find("m", "01:00:04", RUN_TITLE="PR build #8") == (0, [])
+    assert "Pull request #8 is not open at fork:b with the test-build label; nothing to publish." in gh.log
 
 
 def test_pressed_again_within_5_minutes_the_latest_press_is_named(gh):
@@ -400,7 +448,7 @@ def test_new_commits_and_no_label_is_nothing_to_publish(gh):
     gh.labelled("labeled:test-build:m@01:00:00", head=OTHER, labels=("bug",))
     gh.role("m", "write")
     assert gh.find("m", "01:00:04") == (0, [])
-    assert "No open pull request at fork:b carries the test-build label; nothing to publish." in gh.log
+    assert "Pull request #7 is not open at fork:b with the test-build label; nothing to publish." in gh.log
 
 
 @pytest.mark.parametrize("permission, want", [
@@ -437,7 +485,7 @@ def test_no_label_is_nothing_to_publish(gh):
     gh.labelled("labeled:test-build:m@01:00:00", labels=("bug",))
     gh.role("m", "write")
     assert gh.find("m", "01:00:04") == (0, [])
-    assert "No open pull request at fork:b carries the test-build label; nothing to publish." in gh.log
+    assert "Pull request #7 is not open at fork:b with the test-build label; nothing to publish." in gh.log
 
 
 @pytest.mark.parametrize("env", [{"EVENT_RUN_ID": "901"}, {"RUN_WORKFLOW": ""}, {"RUN_ACTOR": ""}, {"RUN_CREATED": ""}],

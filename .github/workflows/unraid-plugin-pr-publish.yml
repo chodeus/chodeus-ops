@@ -48,6 +48,11 @@ env:
 jobs:
   publish:
     runs-on: ubuntu-latest
+    # one publish per head at a time, up to 100 waiting runs kept where the default keeps only the newest;
+    # must differ from any caller-level group name: one name at both levels deadlocks
+    concurrency:
+      group: unraid-plugin-pr-publish-${{ inputs.head_owner }}:${{ inputs.head_branch }}
+      queue: max
     permissions:
       contents: write
       pull-requests: write
@@ -61,6 +66,7 @@ jobs:
           RUN_ACTOR: ${{ github.event.workflow_run.actor.login }}
           RUN_CREATED: ${{ github.event.workflow_run.created_at }}
           CONCLUSION: ${{ github.event.workflow_run.conclusion }}
+          RUN_TITLE: ${{ github.event.workflow_run.display_title }}
           EVENT_RUN_ID: ${{ github.event.workflow_run.id }}
           RUN_WORKFLOW: ${{ github.event.workflow_run.workflow_id }}
           HEAD_REPO: ${{ github.event.workflow_run.head_repository.full_name }}
@@ -72,26 +78,26 @@ jobs:
           # the gate reads the run from the caller's workflow_run event, so run_id must be that event's run
           [ "$EVENT_RUN_ID" = "$RUN_ID" ] && [[ "$RUN_WORKFLOW" =~ ^[0-9]+$ ]] && [ -n "$RUN_ACTOR" ] && [ -n "$RUN_CREATED" ] \
             || { echo "::error::call this from PR build's workflow_run event with run_id set to that run (got run_id $RUN_ID, event run '$EVENT_RUN_ID')"; exit 1; }
+          # the build caller's run-name; the pull request's copy sets it, so it only picks among the labelled pull
+          # requests open at this head
+          named='^PR build #([1-9][0-9]*)$'
+          [[ "$RUN_TITLE" =~ $named ]] || { echo "::error::this PR build run is not named 'PR build #<number>': its caller needs the run-name templates/caller-unraid-plugin-pr-build.yml sets"; exit 1; }
+          number=${BASH_REMATCH[1]}
           # gh encodes the fields; a branch name may hold & # + and would split a hand-built query
           open=$(gh api -X GET "repos/$GITHUB_REPOSITORY/pulls" -f state=open -f per_page=100 -f head="$HEAD")
           # the label is the maintainer's go; checked here too because this is the privileged job
-          labelled=$(jq -r --arg l "$LABEL" '.[] | select(any(.labels[]; .name == $l)) | "\(.number):\(.head.sha)"' <<<"$open")
-          if [ -z "$labelled" ]; then
-            echo "No open pull request at $HEAD carries the $LABEL label; nothing to publish."
+          tip=$(jq -r --arg l "$LABEL" --argjson n "$number" '.[] | select(.number == $n and any(.labels[]; .name == $l)) | .head.sha' <<<"$open")
+          if [ -z "$tip" ]; then
+            echo "Pull request #$number is not open at $HEAD with the $LABEL label; nothing to publish."
             exit 0
           fi
           # the pull request's own copy of PR build runs, on any event it names: the go is a run its starter's press began.
-          # One head can be open against two bases: the run is judged as a build of the one its starter pressed last
-          own="" number="" tip="" presses=""
-          for pr in $labelled; do
-            # unreadable, no press can be told apart, so the run is noted and the label comes off
-            p=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/${pr%%:*}/events?per_page=100" --jq "$PRESSES") \
-              || { printf '%s\n' "number=${pr%%:*}" unlabel=true >> "$GITHUB_OUTPUT"; exit 1; }
-            p=$(sort <<<"$p")
-            # a run is created after its press; both times are UTC in one format, so they compare as text
-            o=$(awk -v a="$RUN_ACTOR" -v c="$RUN_CREATED" '$2 == a && $1 <= c' <<<"$p" | tail -n 1)
-            if [[ "$o" > "$own" ]]; then own=$o number=${pr%%:*} tip=${pr#*:} presses=$p; fi
-          done
+          # Unreadable, no press can be told apart, so the run is noted and the label comes off
+          presses=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$number/events?per_page=100" --jq "$PRESSES") \
+            || { printf '%s\n' "number=$number" unlabel=true >> "$GITHUB_OUTPUT"; exit 1; }
+          presses=$(sort <<<"$presses")
+          # a run is created after its press; both times are UTC in one format, so they compare as text
+          own=$(awk -v a="$RUN_ACTOR" -v c="$RUN_CREATED" '$2 == a && $1 <= c' <<<"$presses" | tail -n 1)
           # a run its starter never pressed for, such as a contributor's push, leaves the comment and the label alone
           if [ -z "$own" ]; then
             echo "$RUN_ACTOR did not press the $LABEL label before this run; nothing to publish."
@@ -108,7 +114,7 @@ jobs:
           # from here on the label comes off only for a run that is, or may be, its latest press's own;
           # two presses in one second differ by presser
           grant() { if [ "$own" = "$(tail -n 1 <<<"$presses")" ]; then printf '%s\n' unlabel=true "press=$own" >> "$GITHUB_OUTPUT"; fi; }
-          # the press's own run is the first one its presser started on this head after it; a later one may build later commits.
+          # the press's own run is the first one its presser started for this pull request after it; a later one may build later commits.
           # Unreadable, this run may be that run: it takes the label off if its press is the latest
           runs=$(gh api -X GET "repos/$GITHUB_REPOSITORY/actions/workflows/$RUN_WORKFLOW/runs" -f actor="$RUN_ACTOR" \
             -f event=pull_request -f created="$pressed..$RUN_CREATED" -f per_page=100) || { grant; exit 1; }
@@ -120,7 +126,8 @@ jobs:
           # the pull request's copy decides which run skips, so with runs on two commits the pressed one is not known
           jq -e --arg sha "$HEAD_SHA" 'all(.head_sha == $sha)' <<<"$since" >/dev/null || { grant; refuse \
             "\`$RUN_ACTOR\` started runs on more than one commit after pressing the \`$LABEL\` label, so the pressed commit is not known"; }
-          first=$(jq -r 'map(select(.conclusion != "skipped")) | min_by(.id) | .id' <<<"$since")
+          # first among this pull request's runs: another pull request from this head has its own press and run
+          first=$(jq -r --arg t "$RUN_TITLE" 'map(select(.conclusion != "skipped" and .display_title == $t)) | min_by(.id) | .id' <<<"$since")
           [ "$first" = "$RUN_ID" ] || refuse "it is not the first run \`$RUN_ACTOR\` started after pressing the \`$LABEL\` label"
           # first, but created over 5 minutes after the press, it may be another event's run: refused, and as no other run
           # came first, it takes the label off if its press is the latest

@@ -2,6 +2,8 @@
 # "PR publish", "PR cleanup" and a repo label named test-build. Mechanics: .github/workflows/unraid-plugin-pr-build.yml.
 
 name: PR build
+# PR publish reads the pull request from this name
+run-name: 'PR build #${{ github.event.pull_request.number }}'
 
 on:
   pull_request:
@@ -10,16 +12,12 @@ on:
 permissions:
   contents: read
 
-concurrency:
-  group: pr-build-${{ github.event.pull_request.number }}
-  cancel-in-progress: false
-
 jobs:
   build:
     # Only the label press builds; the pull request's own build script runs with a read-only token.
     if: github.event.label.name == 'test-build'
     # Pin to a reviewed chodeus-ops commit.
-    uses: chodeus/chodeus-ops/.github/workflows/unraid-plugin-pr-build.yml@f2a43b46d158b76831c8e8e63126b22baef761bb # main
+    uses: chodeus/chodeus-ops/.github/workflows/unraid-plugin-pr-build.yml@REPLACE_WITH_REVIEWED_SHA
     with:
       plg_file: PLUGIN.plg      # <- your manifest
       pr_number: ${{ github.event.pull_request.number }}
