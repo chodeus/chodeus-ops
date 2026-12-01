@@ -34,6 +34,7 @@ while [ $# -gt 0 ]; do
 done
 ep=${ep#repos/o/r/}; ep=${ep%%\?*}
 grep -qxF -- "$ep" "$W/fail502" 2>/dev/null && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }
+grep -qxF -- "$ep" "$W/gone404" 2>/dev/null && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
 case $method in PATCH|POST|DELETE) echo "$method $ep $body" >>"$W/calls"; exit 0 ;; esac
 f="$W/api/$ep.json"
 # GitHub lists no comments as [], not a 404
@@ -125,6 +126,9 @@ class Stub:
     def fail(self, *endpoints):
         (self.dir / "fail502").write_text("".join(f"{e}\n" for e in endpoints))
 
+    def gone(self, *endpoints):
+        (self.dir / "gone404").write_text("".join(f"{e}\n" for e in endpoints))
+
     def run(self, script, out, **env):
         out.write_text("")
         full = {**os.environ, "PATH": f"{self.bin}:{os.environ['PATH']}", "GH_STATE": str(self.dir),
@@ -151,6 +155,7 @@ class Stub:
         """The label step, after a Find step that named <press>; returns the label writes."""
         p = self.run(_step("name", LABEL_STEP)["run"], self.dir / "out", PR="7", PRESS=press)
         self.log = p.stdout + p.stderr
+        self.off = (self.dir / "out").read_text().splitlines() == ["off=true"]
         calls = self.dir / "calls"
         return p.returncode, calls.read_text().splitlines() if calls.exists() else []
 
@@ -172,15 +177,22 @@ def test_only_the_run_the_find_step_names_takes_the_label_off():
     assert _step("name", LABEL_STEP)["env"]["PRESS"] == "${{ steps.pr.outputs.press }}"
 
 
+def test_the_comment_runs_after_the_label_step_and_says_what_it_did():
+    names = [step.get("name") for step in _steps()]
+    assert names.index(LABEL_STEP) < names.index("Update the pull request comment")
+    assert _step("name", LABEL_STEP)["id"] == "label"
+    assert _step("name", "Update the pull request comment")["env"]["LABEL_OFF"] == "${{ steps.label.outputs.off == 'true' }}"
+
+
 def test_the_presses_are_readable_and_the_caller_template_grants_that():
     assert yaml.safe_load(WORKFLOW.read_text())["jobs"]["publish"]["permissions"]["issues"] == "read"
     assert yaml.safe_load(TEMPLATE.read_text())["jobs"]["publish"]["permissions"]["issues"] == "read"
 
 
-def test_the_caller_template_passes_on_successful_failed_cancelled_and_timed_out_builds():
+def test_the_caller_template_passes_every_finished_build_but_skipped_and_waiting_ones():
     assert yaml.safe_load(TEMPLATE.read_text())["jobs"]["publish"]["if"] == (
-        "github.event.workflow_run.event == 'pull_request' && contains(fromJSON("
-        "'[\"success\", \"failure\", \"cancelled\", \"timed_out\"]'), github.event.workflow_run.conclusion)")
+        "github.event.workflow_run.event == 'pull_request' && !contains(fromJSON("
+        "'[\"skipped\", \"action_required\"]'), github.event.workflow_run.conclusion)")
 
 
 def test_ci_runs_these_tests_when_a_file_they_read_changes():
@@ -196,6 +208,7 @@ def test_the_press_run_is_published_and_takes_the_label_off(gh):
     assert gh.find("m", "01:00:04") == (0, PUB)
     assert gh.press == "2026-11-27T01:00:00Z m"
     assert gh.unlabel(gh.press) == (0, ["DELETE issues/7/labels/test-build "])
+    assert gh.off
 
 
 @pytest.mark.parametrize("events, fail, want", [
@@ -209,13 +222,27 @@ def test_pressed_again_while_this_run_published_the_label_stays_for_that_press(g
     if fail:
         gh.fail("issues/7/events")
     assert gh.unlabel("2026-11-27T01:00:00Z m") == (0, want)
+    assert gh.off == bool(want)
     if not want:
         assert "The test-build label was added again since; it stays for that press's run." in gh.log
+    if fail:
+        assert "::warning::Could not read the test-build presses again; taking the label off as the Find step decided." in gh.log
 
 
 def test_a_failed_presses_lookup_takes_the_label_off_without_a_second_read(gh):
     gh.fail("issues/7/events")
     assert gh.unlabel("") == (0, ["DELETE issues/7/labels/test-build "])
+    assert gh.off
+
+
+def test_a_label_already_off_counts_as_off_and_a_failed_removal_does_not(gh):
+    gh.gone("issues/7/labels/test-build")
+    assert gh.unlabel("") == (0, [])
+    assert gh.off and "The test-build label was already off." in gh.log
+    gh.gone()
+    gh.fail("issues/7/labels/test-build")
+    assert gh.unlabel("") == (1, [])
+    assert not gh.off
 
 
 @pytest.mark.parametrize("actor, head, conclusion", [("c", SHA, "success"), ("c", OTHER, "success"),
@@ -421,7 +448,7 @@ def test_a_call_without_that_runs_workflow_run_event_stops_before_any_lookup(gh,
 
 
 LOGS = "([build log](https://github.com/o/r/actions/runs/900), [publish log](https://github.com/o/r/actions/runs/42))"
-KEPT = "The `test-build` label stays on for the run of its latest press; if no build follows, remove it and add it again."
+KEPT = "The `test-build` label is still on; if no new build follows, remove it and add it again."
 
 
 @pytest.mark.parametrize("refusal, unlabel, verified, want", [
@@ -438,7 +465,7 @@ KEPT = "The `test-build` label stays on for the run of its latest press; if no b
 def test_the_comment_says_why_and_what_happens_to_the_label(gh, refusal, unlabel, verified, want):
     gh.write("issues/7/comments", [{"id": 77, "user": {"login": "github-actions[bot]"}, "body": "<!-- pr-build -->\nx"}])
     p = gh.run(_step("name", "Update the pull request comment")["run"], gh.dir / "out", PR="7", VERSION="v1",
-               INSTALL_URL="https://i", VERIFIED=verified, CLOSED="false", REFUSED=refusal, UNLABEL=unlabel,
+               INSTALL_URL="https://i", VERIFIED=verified, CLOSED="false", REFUSED=refusal, LABEL_OFF=unlabel,
                RUN_ID="900", GITHUB_RUN_ID="42")
     calls = (gh.dir / "calls").read_text()
     assert p.returncode == 0

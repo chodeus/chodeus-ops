@@ -279,6 +279,30 @@ jobs:
             echo "Pull request #$PR closed while publishing; the release was removed again."
           fi
 
+      - name: Take the label off so the next build needs a new go
+        # for a run that is, or may be, its latest press's own, or when the Find step could not read the presses
+        if: always() && steps.pr.outputs.unlabel == 'true'
+        id: label
+        env:
+          PR: ${{ steps.pr.outputs.number }}
+          PRESS: ${{ steps.pr.outputs.press }}
+        run: |
+          # a press since the Find step owns the label now; a press after this read still loses its label
+          if [ -n "$PRESS" ]; then
+            if ! latest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" --jq "$PRESSES"); then
+              echo "::warning::Could not read the $LABEL presses again; taking the label off as the Find step decided."
+            elif [ "$(sort <<<"$latest" | tail -n 1)" != "$PRESS" ]; then
+              echo "The $LABEL label was added again since; it stays for that press's run."
+              exit 0
+            fi
+          fi
+          # someone may have taken it off meanwhile: that 404 is the outcome wanted, any other error is not
+          if ! err=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels/$LABEL" -X DELETE 2>&1 >/dev/null); then
+            [[ "$err" == *"(HTTP 404)"* ]] || { echo "$err" >&2; exit 1; }
+            echo "The $LABEL label was already off."
+          fi
+          echo "off=true" >> "$GITHUB_OUTPUT"
+
       - name: Update the pull request comment
         # also on failure: a workflow_run job is not a check on the pull request, so this is where a maintainer sees it
         if: always() && steps.pr.outputs.number != ''
@@ -289,13 +313,13 @@ jobs:
           VERIFIED: ${{ steps.verify.outcome == 'success' }}
           CLOSED: ${{ steps.closed.outputs.closed == 'true' }}
           REFUSED: ${{ steps.pr.outputs.refused }}
-          UNLABEL: ${{ steps.pr.outputs.unlabel == 'true' }}
+          LABEL_OFF: ${{ steps.label.outputs.off == 'true' }}
         run: |
           set -euo pipefail
           run_url="https://github.com/$GITHUB_REPOSITORY/actions/runs/$RUN_ID"
           logs="[build log]($run_url), [publish log](https://github.com/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID)"
-          # mirrors the label step's condition
-          next() { if [ "$UNLABEL" = true ]; then echo "$1"; else echo "The \`$LABEL\` label stays on for the run of its latest press; if no build follows, remove it and add it again."; fi; }
+          # says what the label step did
+          next() { if [ "$LABEL_OFF" = true ]; then echo "$1"; else echo "The \`$LABEL\` label is still on; if no new build follows, remove it and add it again."; fi; }
           if [ "$CLOSED" = true ]; then
             body=$(printf '%s\n' "$MARKER" "The test build for this pull request has been removed.")
           elif [ "$VERIFIED" = true ]; then
@@ -311,23 +335,4 @@ jobs:
             gh api "repos/$GITHUB_REPOSITORY/issues/comments/$id" -X PATCH -f body="$body" >/dev/null
           else
             gh api "repos/$GITHUB_REPOSITORY/issues/$PR/comments" -X POST -f body="$body" >/dev/null
-          fi
-
-      - name: Take the label off so the next build needs a new go
-        # for a run that is, or may be, its latest press's own, or when the Find step could not read the presses
-        if: always() && steps.pr.outputs.unlabel == 'true'
-        env:
-          PR: ${{ steps.pr.outputs.number }}
-          PRESS: ${{ steps.pr.outputs.press }}
-        run: |
-          # pressed again while this run published: that press's own run takes the label off. Unreadable, it comes off
-          if [ -n "$PRESS" ] && latest=$(gh api --paginate "repos/$GITHUB_REPOSITORY/issues/$PR/events?per_page=100" --jq "$PRESSES") \
-            && [ "$(sort <<<"$latest" | tail -n 1)" != "$PRESS" ]; then
-            echo "The $LABEL label was added again since; it stays for that press's run."
-            exit 0
-          fi
-          # someone may have taken it off meanwhile: that 404 is the outcome wanted, any other error is not
-          if ! err=$(gh api "repos/$GITHUB_REPOSITORY/issues/$PR/labels/$LABEL" -X DELETE 2>&1 >/dev/null); then
-            [[ "$err" == *"(HTTP 404)"* ]] || { echo "$err" >&2; exit 1; }
-            echo "The $LABEL label was already off."
           fi
