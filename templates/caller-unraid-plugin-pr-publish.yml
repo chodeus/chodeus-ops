@@ -30,7 +30,7 @@ jobs:
       actions: read
       issues: read
     # Pin to a reviewed chodeus-ops commit.
-    uses: chodeus/chodeus-ops/.github/workflows/unraid-plugin-pr-publish.yml@f2a43b46d158b76831c8e8e63126b22baef761bb # main
+    uses: chodeus/chodeus-ops/.github/workflows/unraid-plugin-pr-publish.yml@REPLACE_WITH_REVIEWED_SHA
     with:
       run_id: ${{ github.event.workflow_run.id }}
       head_owner: ${{ github.event.workflow_run.head_repository.owner.login }}
