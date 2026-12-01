@@ -231,7 +231,8 @@ def test_pressed_again_while_this_run_published_the_label_stays_for_that_press(g
 
 
 def test_a_failed_presses_lookup_takes_the_label_off_without_a_second_read(gh):
-    gh.fail("issues/7/events")
+    # readable again by now, with a newer press: a second read would keep the label
+    gh.labelled("labeled:test-build:m@01:00:00", "labeled:test-build:k@01:02:05")
     assert gh.unlabel("") == (0, ["DELETE issues/7/labels/test-build "])
     assert gh.off
 
