@@ -18,9 +18,11 @@ concurrency:
 jobs:
   publish:
     # every finished build comes in so the Find step can note it, but another label's (skipped) and one not run yet
+    # (action_required); listed, not negated, so a new conclusion stays out until it is added here
     if: >-
       github.event.workflow_run.event == 'pull_request'
-      && !contains(fromJSON('["skipped", "action_required"]'), github.event.workflow_run.conclusion)
+      && contains(fromJSON('["success", "failure", "cancelled", "timed_out", "startup_failure", "stale", "neutral"]'),
+        github.event.workflow_run.conclusion)
     # The called workflow can use at most what this job grants: releases, the comment, the artifact, the label presses.
     permissions:
       contents: write

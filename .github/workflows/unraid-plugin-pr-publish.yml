@@ -81,7 +81,7 @@ jobs:
             exit 0
           fi
           # the pull request's own copy of PR build runs, on any event it names: the go is a run its starter's press began.
-          # One head can be open against two bases: the go is in the one its starter pressed last before this run
+          # One head can be open against two bases: the run is judged as a build of the one its starter pressed last
           own="" number="" tip="" presses=""
           for pr in $labelled; do
             # unreadable, no press can be told apart, so the run is noted and the label comes off
@@ -90,9 +90,9 @@ jobs:
             p=$(sort <<<"$p")
             # a run is created after its press; both times are UTC in one format, so they compare as text
             o=$(awk -v a="$RUN_ACTOR" -v c="$RUN_CREATED" '$2 == a && $1 <= c' <<<"$p" | tail -n 1)
-            if [ -n "$o" ] && [[ "$o" > "$own" ]]; then own=$o number=${pr%%:*} tip=${pr#*:} presses=$p; fi
+            if [[ "$o" > "$own" ]]; then own=$o number=${pr%%:*} tip=${pr#*:} presses=$p; fi
           done
-          # a run its starter never pressed for, such as one of another label's, leaves the comment and the label alone
+          # a run its starter never pressed for, such as a contributor's push, leaves the comment and the label alone
           if [ -z "$own" ]; then
             echo "$RUN_ACTOR did not press the $LABEL label before this run; nothing to publish."
             exit 0

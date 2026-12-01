@@ -191,8 +191,9 @@ def test_the_presses_are_readable_and_the_caller_template_grants_that():
 
 def test_the_caller_template_passes_every_finished_build_but_skipped_and_waiting_ones():
     assert yaml.safe_load(TEMPLATE.read_text())["jobs"]["publish"]["if"] == (
-        "github.event.workflow_run.event == 'pull_request' && !contains(fromJSON("
-        "'[\"skipped\", \"action_required\"]'), github.event.workflow_run.conclusion)")
+        "github.event.workflow_run.event == 'pull_request' && contains(fromJSON('[\"success\", \"failure\", "
+        "\"cancelled\", \"timed_out\", \"startup_failure\", \"stale\", \"neutral\"]'),\n"
+        "  github.event.workflow_run.conclusion)")
 
 
 def test_ci_runs_these_tests_when_a_file_they_read_changes():
