@@ -55,7 +55,7 @@
       "platformAutomerge": true
     },
     {
-      "description": "docker/dockerfile (the # syntax= line) digest PRs sat pending on the 3-day hold above long after the tag was pushed (Sonarr#14, Lidarr#101), so let one through when no release date reaches Renovate. It is Docker's own BuildKit frontend, and each repo's image build tests it.",
+      "description": "docker/dockerfile (the # syntax= line) digest PRs sat pending on the 3-day hold above long after the tag was pushed (Sonarr#14, Lidarr#101), so let one through when no release date reaches Renovate. It is Docker's own BuildKit frontend, gated by the same image build as the bases above.",
       "matchManagers": ["dockerfile"],
       "matchPackageNames": ["docker/dockerfile"],
       "matchUpdateTypes": ["digest"],
