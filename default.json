@@ -69,16 +69,10 @@
       "enabled": false
     },
     {
-      "description": "Keep pydantic + pydantic-core in lockstep. pydantic strictly pins pydantic-core in its metadata, so bumping one without the other yields an unresolvable PR.",
-      "matchManagers": ["pip_requirements", "pip_setup", "pyproject"],
+      "description": "Keep pydantic + pydantic-core in lockstep. pydantic strictly pins pydantic-core in its metadata, so bumping one without the other yields an unresolvable PR. Pip files only: no chodeus pyproject.toml pinned pydantic-core on 2026-12-09.",
+      "matchManagers": ["pip_requirements", "pip_setup"],
       "matchPackageNames": ["pydantic", "pydantic-core", "pydantic_core"],
       "groupName": "pydantic"
-    },
-    {
-      "description": "Group Python dev deps",
-      "matchManagers": ["pip_requirements", "pip_setup", "pyproject"],
-      "matchDepTypes": ["devDependencies"],
-      "groupName": "python-dev"
     },
     {
       "description": "Group GitHub Actions",
