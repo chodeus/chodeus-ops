@@ -55,13 +55,6 @@
       "platformAutomerge": true
     },
     {
-      "description": "docker/dockerfile (the # syntax= line) digest PRs sat pending on the 3-day hold above long after the tag was pushed (Sonarr#14, Lidarr#101), so let one through when no release date reaches Renovate. It is Docker's own BuildKit frontend, gated by the same image build as the bases above.",
-      "matchManagers": ["dockerfile"],
-      "matchPackageNames": ["docker/dockerfile"],
-      "matchUpdateTypes": ["digest"],
-      "minimumReleaseAgeBehaviour": "timestamp-optional"
-    },
-    {
       "description": "Auto-merge GitHub Actions digest bumps once the upstream commit is at least 7 days old. A repointed or compromised tag is normally noticed and reverted within days, and the check a human can do on a SHA (does it match the tag?) is exactly what Renovate already did when it resolved the digest, so waiting is the defence, not the review. chodeus-ops is excluded by the rule below.",
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["digest"],
@@ -76,7 +69,7 @@
       "enabled": false
     },
     {
-      "description": "Keep pydantic + pydantic-core in lockstep. pydantic strictly pins pydantic-core in its metadata, so bumping one without the other yields an unresolvable PR.",
+      "description": "Keep pydantic + pydantic-core in lockstep. pydantic strictly pins pydantic-core in its metadata, so bumping one without the other yields an unresolvable PR. Pip files only: no chodeus pyproject.toml pinned pydantic-core on 2026-12-09.",
       "matchManagers": ["pip_requirements", "pip_setup"],
       "matchPackageNames": ["pydantic", "pydantic-core", "pydantic_core"],
       "groupName": "pydantic"
