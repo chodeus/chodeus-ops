@@ -370,6 +370,32 @@ def test_check_reports_unsynced_plg(fv3):
     assert run("check", "--changelog", changelog, "--plg", plg, "--channel", "beta", "--branch", "beta") == 1
 
 
+def test_check_takes_a_placeholder_version_only_before_the_channels_first_release(tmp_path, capsys):
+    plg, changelog = tmp_path / "p.plg", tmp_path / "CHANGELOG.md"
+    changelog.write_text("# Changelog\n\n## Unreleased\n\n- First feature\n")
+
+    def check(channel, branch):
+        return run("check", "--changelog", changelog, "--plg", plg, "--channel", channel, "--branch", branch)
+
+    for channel, branch in (("beta", "beta"), ("stable", "main")):
+        plg.write_text(_manifest(branch, "0000.00.00"))
+        run("render", "--plg", plg, "--changelog", changelog, "--channel", channel)
+        assert check(channel, branch) == 0
+    stamped = run("stamp", "--changelog", changelog, "--version", "2026.09.20.1", "--beta")
+    assert stamped == 0
+    # the beta channel has a release now and the manifest is not at it; stable still has none
+    plg.write_text(_manifest("beta", "0000.00.00"))
+    run("render", "--plg", plg, "--changelog", changelog, "--channel", "beta")
+    capsys.readouterr()
+    refused = check("beta", "beta")
+    said = capsys.readouterr().out
+    assert refused == 1
+    assert "version entity '0000.00.00' has no matching CHANGELOG section for channel beta" in said
+    plg.write_text(_manifest("main", "0000.00.00"))
+    run("render", "--plg", plg, "--changelog", changelog, "--channel", "stable")
+    assert check("stable", "main") == 0
+
+
 def test_verify_asset_compares_md5_and_reports_download_failure(fv3, monkeypatch):
     plg, changelog = fv3
     run("migrate", "--plg", plg, "--changelog", changelog)
@@ -552,6 +578,16 @@ def test_last_version_and_entity(fv3):
     assert run("entity", "--plg", plg, "--name", "nope") == 2
 
 
+def test_last_version_prints_nothing_before_the_channels_first_release(tmp_path, capsys):
+    changelog = tmp_path / "CHANGELOG.md"
+    last = lambda channel: (run("last-version", "--changelog", changelog, "--channel", channel), capsys.readouterr().out)  # noqa: E731
+    changelog.write_text("# Changelog\n\n## Unreleased\n\n- First feature\n")
+    assert last("beta") == (0, "")
+    changelog.write_text("# Changelog\n\n## 2026.09.20.1 (beta)\n\n- First feature\n")
+    assert last("stable") == (0, "")
+    assert last("beta") == (0, "2026.09.20.1\n")
+
+
 RELEASES = ('[{"tag_name":"v2026.09.21","prerelease":false,"draft":true},'
             '{"tag_name":"pr-12-2026.09.20.0260920101010","prerelease":true,"draft":false},'
             '{"tag_name":"test-2026.09.19.9101010","prerelease":true,"draft":false},'
@@ -700,6 +736,14 @@ def test_merge_manifest_keeps_an_installer_fix_made_on_our_side():
                                _manifest(version="2026.09.21", md5="c" * 32))
     assert "chmod 755 /usr/local/sbin/x" in merged
     assert pr.plg_entities(merged)["version"] == "2026.09.22.1" and "/beta/" in pr.plg_entities(merged)["pluginURL"]
+
+
+def test_merge_manifest_for_a_branch_with_no_release_takes_the_other_release_and_keeps_its_plugin_url():
+    ours, theirs = _manifest("beta", "0000.00.00", "0" * 32), _manifest(version="2026.09.21", md5="c" * 32)
+    ents = pr.plg_entities(pr.merge_manifest(ours, ours, theirs, ours_never_released=True))
+    assert (ents["version"], ents["md5"]) == ("2026.09.21", "c" * 32) and "/beta/" in ents["pluginURL"]
+    with pytest.raises(pr.ChangelogError, match="the manifest being merged in must declare version, md5 and pluginURL"):
+        pr.merge_manifest(ours, ours, theirs.replace("<!ENTITY md5", "<!ENTITY sum"), ours_never_released=True)
 
 
 def test_merge_manifest_refuses_both_branches_changing_the_same_installer_line(tmp_path):
@@ -897,12 +941,24 @@ def test_decide_stops_when_the_other_channels_lookup_fails(tmp_path, decide_repo
     assert r.returncode != 0 and "mode" not in out
 
 
+# A plugin's build command at its edge: one package in dist/, version and md5 written into the manifest.
+BUILD_STUB = """import hashlib, pathlib, re, sys
+version = sys.argv[sys.argv.index("--version") + 1]
+pkg = pathlib.Path("dist") / f"p-{version}.txz"
+pkg.parent.mkdir(exist_ok=True)
+pkg.write_bytes(version.encode())
+plg = pathlib.Path("p.plg")
+text = re.sub(r'(<!ENTITY version ")[^"]*', lambda m: m.group(1) + version, plg.read_text())
+plg.write_text(re.sub(r'(<!ENTITY md5 ")[^"]*', lambda m: m.group(1) + hashlib.md5(pkg.read_bytes()).hexdigest(), text))
+"""
+
+
 class Channels:
     """A bare origin with main and beta, driven through the real release scripts."""
 
     PLG = "p.plg"
 
-    def __init__(self, tmp):
+    def __init__(self, tmp, released="2026.09.19"):
         self.tmp, self.origin, self.work, self.user = tmp, tmp / "origin.git", tmp / "work", tmp / "user"
         bindir = tmp / "bin"
         bindir.mkdir()
@@ -917,12 +973,15 @@ class Channels:
         self.sh(tmp, "init", "-q", "--bare", "-b", "main", str(self.origin))
         self.sh(tmp, "clone", "-q", str(self.origin), str(self.user))
         self.sh(self.user, "switch", "-q", "-c", "main")
-        (self.user / "CHANGELOG.md").write_text("# Changelog\n\n## 2026.09.19\n\n- Old stable\n")
+        # released=None: a plugin before its first release, with no section, no tag and the placeholder version
+        self.version = released or "0000.00.00"
+        (self.user / "CHANGELOG.md").write_text(f"# Changelog\n\n## {released}\n\n- Old stable\n" if released else "# Changelog\n\n## Unreleased\n")
         self.write_manifest("main", "stable")
         (self.user / "f").write_text("0")
         self.sh(self.user, "add", "-A")
         self.sh(self.user, "commit", "-qm", "chore: initial")
-        self.sh(self.user, "tag", "v2026.09.19")
+        if released:
+            self.sh(self.user, "tag", f"v{released}")
         self.sh(self.user, "push", "-q", "origin", "main", "--tags")
         self.sh(self.user, "switch", "-q", "-c", "beta")
         self.write_manifest("beta", "beta")
@@ -935,7 +994,7 @@ class Channels:
 
     def write_manifest(self, branch, channel):
         plg = self.user / self.PLG
-        plg.write_text(_manifest(branch, "2026.09.19", "0123456789abcdef0123456789abcdef"))
+        plg.write_text(_manifest(branch, self.version, "0123456789abcdef0123456789abcdef"))
         assert run("render", "--plg", plg, "--changelog", self.user / "CHANGELOG.md", "--channel", channel) == 0
 
     def on(self, branch):
@@ -980,16 +1039,29 @@ class Channels:
         self.sh(self.user, "tag", f"v{version}")
         self.sh(self.user, "push", "-q", "origin", "HEAD", "--tags")
 
-    def run(self, script, ok=True, **env):
+    def run(self, script, ok=True, at="main", **env):
         self.sh(self.work, "fetch", "-q", "origin", "--tags")
         self.sh(self.work, "reset", "-q", "--hard")
-        self.sh(self.work, "checkout", "-q", "--detach", "origin/main")
+        self.sh(self.work, "checkout", "-q", "--detach", f"origin/{at}")
         r = subprocess.run(["bash", str(SCRIPTS / script)], cwd=self.work, env={**self.env, **env},
                            capture_output=True, text=True)
         if not ok:
             return r
         assert r.returncode == 0, r.stdout + r.stderr
         return r.stdout
+
+    def dry_cut(self, branch, channel):
+        """The real cut script on a branch tip as a dry run with a stub build: (version, the release commit's changelog, its manifest)."""
+        build = self.tmp / "bin" / "plugin-build"
+        build.write_text("#!/usr/bin/env python3\n" + BUILD_STUB)
+        build.chmod(0o755)
+        # the cut points origin at github.com/<repo> around the build; this keeps that URL on the local origin
+        self.sh(self.work, "config", f"url.{self.origin}.insteadOf", "https://github.com/o/r.git")
+        out = self.run("plg_release_cut.sh", at=branch, CHANNEL=channel, BASE=branch, STABLE_BRANCH="main", TZ="Australia/Perth",
+                       DRY_RUN="true", GITHUB_REPOSITORY="o/r", BUILD_CMD=build.name)
+        version = re.search(r"^release version: (\S+)$", out, re.M).group(1)
+        assert f"dry run — would push {branch}, tag v{version}" in out
+        return version, self.sh(self.work, "show", "HEAD:CHANGELOG.md"), self.sh(self.work, "show", f"HEAD:{self.PLG}")
 
     def show(self, ref, path):
         self.sh(self.user, "fetch", "-q", "origin")
@@ -1012,6 +1084,84 @@ class Channels:
 @pytest.fixture
 def channels(tmp_path):
     return Channels(tmp_path)
+
+
+@pytest.fixture
+def new_plugin(tmp_path):
+    return Channels(tmp_path, released=None)
+
+
+def test_a_new_plugin_with_nothing_to_announce_opens_no_release_pr(new_plugin):
+    out = new_plugin.run("plg_release_pr.sh", CHANNEL="beta", BASE="beta")
+    assert "nothing to release on beta" in out
+    pushed = new_plugin.sh(new_plugin.user, "ls-remote", "--heads", "origin", "release/beta")
+    assert pushed == ""
+
+
+def test_a_new_plugins_first_beta_goes_from_release_pr_to_cut(new_plugin):
+    """Before any release the notes start at the branch's first commit, and the cut takes the placeholder version."""
+    new_plugin.commit("beta", "feat: first feature")
+    new_plugin.commit("beta", "fix: first fix")
+    out = new_plugin.run("plg_release_pr.sh", CHANNEL="beta", BASE="beta")
+    assert "nothing to release" not in out
+    assert new_plugin.unreleased("release/beta") == ["- fix: first fix", "- feat: first feature"]
+    new_plugin.merge_pr("release/beta", "beta")
+    version, changelog, manifest = new_plugin.dry_cut("beta", "beta")
+    assert re.fullmatch(r"\d{4}\.\d{2}\.\d{2}\.1", version)
+    assert f"## {version} (beta)\n\n- fix: first fix\n- feat: first feature\n" in changelog
+    assert f'<!ENTITY version "{version}">' in manifest
+    assert f"<CHANGES>\n\n###{version}\n- fix: first fix\n- feat: first feature\n</CHANGES>" in manifest
+
+
+def test_a_new_plugins_first_stable_promotes_its_first_beta(new_plugin):
+    new_plugin.commit("beta", "feat: first feature")
+    new_plugin.run("plg_release_pr.sh", CHANNEL="beta", BASE="beta")
+    new_plugin.merge_pr("release/beta", "beta")
+    new_plugin.cut("beta", "2026.09.21.1", "beta")
+    new_plugin.run("plg_release_pr.sh", CHANNEL="stable", BASE="main")
+    assert new_plugin.unreleased("release/stable") == ["- feat: first feature"]
+    new_plugin.commit("release/stable", "Update CHANGELOG.md", "CHANGELOG.md", lambda t: t.replace("- feat: first feature\n\n", "- The first feature\n\n", 1))
+    new_plugin.merge_pr("release/stable", "main")
+    version, changelog, manifest = new_plugin.dry_cut("main", "stable")
+    assert re.fullmatch(r"\d{4}\.\d{2}\.\d{2}", version)
+    assert f"## {version}\n\n- The first feature\n" in changelog
+    assert f'<!ENTITY version "{version}">' in manifest
+    assert f"<CHANGES>\n\n###{version}\n- The first feature\n</CHANGES>" in manifest
+
+
+def test_a_first_stable_counts_from_the_first_commit_when_main_already_holds_a_beta_tag(new_plugin):
+    """A beta's tag is no stable release: with no stable yet, nothing the branch holds has been announced on stable."""
+    new_plugin.commit("beta", "feat: first feature")
+    new_plugin.run("plg_release_pr.sh", CHANNEL="beta", BASE="beta")
+    new_plugin.merge_pr("release/beta", "beta")
+    new_plugin.cut("beta", "2026.09.21.1", "beta")
+    new_plugin.sh(new_plugin.user, "push", "-q", "-f", "origin", "origin/beta:main")
+    new_plugin.commit("main", "chore: the stable manifest", Channels.PLG, lambda t: t.replace("/beta/", "/main/"))
+    out = new_plugin.run("plg_release_pr.sh", CHANNEL="stable", BASE="main")
+    assert "nothing to release" not in out
+    assert new_plugin.unreleased("release/stable") == ["- feat: first feature"]
+
+
+def test_a_new_plugins_first_stable_goes_back_into_a_beta_that_has_no_release(new_plugin):
+    """A beta branch whose changelog has no release takes the stable release's version and md5, and keeps its pluginURL."""
+    new_plugin.commit("beta", "feat: unreleased beta work")
+    new_plugin.commit("main", "feat: first feature")
+    new_plugin.run("plg_release_pr.sh", CHANNEL="stable", BASE="main")
+    new_plugin.merge_pr("release/stable", "main")
+    new_plugin.cut("main", "2026.09.21", "stable")
+    # the md5 the cut's build leaves in the manifest
+    new_plugin.commit("main", "chore(release): package md5 [skip ci]", Channels.PLG, lambda t: t.replace("0123456789abcdef0123456789abcdef", "f" * 32))
+    new_plugin.run("plg_release_backmerge.sh", BASE="main", VERSION="2026.09.21")
+    beta = pr.plg_entities(new_plugin.show("beta", Channels.PLG))
+    assert (beta["version"], beta["md5"]) == ("2026.09.21", "f" * 32)
+    assert "/beta/" in beta["pluginURL"]
+    assert new_plugin.check("beta", "beta", "beta") == 0
+    new_plugin.run("plg_release_pr.sh", CHANNEL="beta", BASE="beta")
+    assert new_plugin.unreleased("release/beta") == ["- feat: unreleased beta work"]
+    new_plugin.merge_pr("release/beta", "beta")
+    version, changelog, manifest = new_plugin.dry_cut("beta", "beta")
+    assert f"## {version} (beta)\n\n- feat: unreleased beta work\n\n## 2026.09.21\n" in changelog
+    assert f'<!ENTITY version "{version}">' in manifest
 
 
 def test_stable_pr_carries_an_urgent_main_fix_after_a_stable_release(channels):

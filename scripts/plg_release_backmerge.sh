@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# After a stable release: merge the stable branch into beta, keeping beta's release fields, and re-render its CHANGES.
+# After a stable release: merge stable into beta and re-render its CHANGES. Beta keeps its release fields once its changelog has a release.
 # Env: BASE BETA_BRANCH PLG CHANGELOG OPS GIT_USER GIT_EMAIL VERSION DRY_RUN
 set -euo pipefail
 
@@ -15,7 +15,13 @@ plg_git_setup
 git fetch --no-tags origin "+refs/heads/$BASE:refs/remotes/origin/$BASE" "+refs/heads/$BETA_BRANCH:refs/remotes/origin/$BETA_BRANCH"
 git switch -q -C "$BETA_BRANCH" "origin/$BETA_BRANCH"
 
-plg_merge "origin/$BASE" beta
+# No release of either channel in beta's changelog: beta has no version or md5 to keep and takes the stable release's.
+beta_cl="$SCRATCH/beta-changelog.md"
+git show "origin/$BETA_BRANCH:$CHANGELOG" > "$beta_cl"
+beta_last=$($PLGR last-version --changelog "$beta_cl" --channel beta)
+never=()
+[ -n "$beta_last" ] || never=(never-released)
+plg_merge "origin/$BASE" beta "${never[@]}"
 $PLGR check --changelog "$CHANGELOG" --plg "$PLG" --channel beta --branch "$BETA_BRANCH"
 
 # --allow-empty: an already-merged base leaves nothing staged, and that is not a failure.

@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Sourced, not executed. Merges another ref into HEAD between the channel branches; its files go in the caller's $SCRATCH.
 
-# $1 = ref to merge, $2 = the channel of HEAD. The .plg merges three ways, keeping HEAD's version, md5 and
-# pluginURL, then CHANGES is rendered for $2; the changelog gains the other side's releases.
+# $1 = ref to merge, $2 = HEAD's channel, $3 = "never-released" when HEAD's changelog has no release. The .plg merges three ways and keeps
+# HEAD's version, md5 and pluginURL (with $3, only pluginURL); CHANGES is rendered for $2; the changelog gains the other releases.
 plg_merge() {
   local from=$1 channel=$2 base="${SCRATCH:?}/base.plg" ours="$SCRATCH/ours.plg" theirs="$SCRATCH/theirs.plg"
-  local theirs_cl="$SCRATCH/theirs-changelog.md"
+  local theirs_cl="$SCRATCH/theirs-changelog.md" flags=()
+  [ "${3:-}" != never-released ] || flags=(--ours-never-released)
   git show "$(git merge-base HEAD "$from"):$PLG" > "$base"
   git show "HEAD:$PLG" > "$ours"
   git show "$from:$PLG" > "$theirs"
@@ -20,7 +21,7 @@ plg_merge() {
       esac
     done < <(git diff -z --name-only --diff-filter=U)
   fi
-  $PLGR merge-manifest --base "$base" --ours "$ours" --theirs "$theirs" --out "$PLG"
+  $PLGR merge-manifest --base "$base" --ours "$ours" --theirs "$theirs" --out "$PLG" "${flags[@]}"
   git show "HEAD:$CHANGELOG" > "$CHANGELOG"
   $PLGR merge-changelog --ours "$CHANGELOG" --theirs "$theirs_cl" --out "$CHANGELOG"
   $PLGR render --plg "$PLG" --changelog "$CHANGELOG" --channel "$channel"
