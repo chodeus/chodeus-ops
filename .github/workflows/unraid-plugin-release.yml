@@ -225,7 +225,7 @@ jobs:
           BETA_BRANCH: ${{ inputs.beta_branch }}
         run: bash "$OPS/plg_release_pr.sh"
 
-      # A stable release flows back into beta, keeping beta's manifest.
+      # A stable release flows back into beta, which keeps its manifest's release fields once its changelog has a release.
       - name: Merge stable back into beta
         if: steps.decide.outputs.mode == 'release' && steps.decide.outputs.channel == 'stable' && inputs.beta_branch != ''
         working-directory: repo

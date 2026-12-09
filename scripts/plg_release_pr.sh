@@ -65,7 +65,10 @@ fi
 since="$OLD_SYNC"
 if [ -z "$since" ] || ! git merge-base --is-ancestor "$since" "origin/$BASE" 2>/dev/null; then
   last=$($PLGR last-version --changelog "$CHANGELOG" --channel "$CHANNEL")
-  if git rev-parse -q --verify "refs/tags/v$last" >/dev/null; then
+  if [ -z "$last" ]; then
+    # No release on this channel yet, so no tag counts for it (a beta's does not for stable): seed from the first commit.
+    since=""
+  elif git rev-parse -q --verify "refs/tags/v$last" >/dev/null; then
     since="v$last"
   else
     since=$(git describe --tags --abbrev=0 --match 'v*' "origin/$BASE" 2>/dev/null || true)

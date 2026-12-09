@@ -249,8 +249,8 @@ def _without_release_fields(text: str) -> str:
     return "\n".join(head + tail) + "\n"
 
 
-def merge_manifest(base: str, ours: str, theirs: str) -> str:
-    """Merge two branches' manifests, keeping ours' release entities; CHANGES is left empty for render."""
+def merge_manifest(base: str, ours: str, theirs: str, ours_never_released: bool = False) -> str:
+    """Merge two manifests, keeping ours' release entities (ours_never_released: only its pluginURL); CHANGES is left for render."""
     with tempfile.TemporaryDirectory() as tmp:
         paths = []
         for name, text in (("ours", ours), ("base", base), ("theirs", theirs)):
@@ -266,6 +266,12 @@ def merge_manifest(base: str, ours: str, theirs: str) -> str:
     keep = {m.group(2): m.group(3) for m in RELEASE_ENTITY_RE.finditer(ours)}
     if len(keep) != 3:
         raise ChangelogError("the manifest must declare version, md5 and pluginURL entities")
+    if ours_never_released:
+        # ours has no release fields worth keeping but its pluginURL: it takes the other side's version and md5
+        taken = {m.group(2): m.group(3) for m in RELEASE_ENTITY_RE.finditer(theirs)}
+        if len(taken) != 3:
+            raise ChangelogError("the manifest being merged in must declare version, md5 and pluginURL entities")
+        keep.update(version=taken["version"], md5=taken["md5"])
     return RELEASE_ENTITY_RE.sub(lambda m: m.group(1) + keep[m.group(2)] + m.group(4), r.stdout)
 
 
@@ -428,7 +434,9 @@ def cmd_check(a) -> int:
         problems.append(f"pluginURL points at branch {m.group('branch')!r}, expected {a.branch!r}")
     if not re.fullmatch(r"[0-9a-f]{32}", ents.get("md5", "")):
         problems.append("md5 entity is not a 32-char hex digest")
-    if not any(s.version == ents.get("version") for s in log.released(a.channel)):
+    released = log.released(a.channel)
+    # Before the channel's first release the manifest still holds its placeholder version: nothing to match yet.
+    if released and not any(s.version == ents.get("version") for s in released):
         problems.append(f"version entity {ents.get('version')!r} has no matching CHANGELOG section for channel {a.channel}")
     section = log.unreleased()
     if a.require_nonempty and (section is None or not section.bullets()):
@@ -463,7 +471,7 @@ def cmd_next_version(a) -> int:
 
 def cmd_merge_manifest(a) -> int:
     base, ours, theirs = (p.read_text(encoding="utf-8") for p in (a.base, a.ours, a.theirs))
-    a.out.write_text(merge_manifest(base, ours, theirs), encoding="utf-8")
+    a.out.write_text(merge_manifest(base, ours, theirs, a.ours_never_released), encoding="utf-8")
     print(f"merged the manifest into {a.out}")
     return 0
 
@@ -504,10 +512,10 @@ def cmd_merge_changelog(a) -> int:
 
 
 def cmd_last_version(a) -> int:
+    """Print the channel's first listed release in the changelog, or nothing when it has none."""
     released = load_changelog(a.changelog).released(a.channel)
-    if not released:
-        raise ChangelogError(f"no released sections for channel {a.channel}")
-    print(released[0].version)
+    if released:
+        print(released[0].version)
     return 0
 
 
@@ -550,7 +558,7 @@ def build_parser() -> argparse.ArgumentParser:
         "--tz": dict(default="Australia/Perth"), "--date": dict(default=""), "--repo": dict(type=Path, default=Path("."))})
     add("merge-manifest", cmd_merge_manifest, **{"--base": dict(type=Path, required=True),
         "--ours": dict(type=Path, required=True), "--theirs": dict(type=Path, required=True),
-        "--out": dict(type=Path, required=True)})
+        "--out": dict(type=Path, required=True), "--ours-never-released": dict(action="store_true")})
     add("last-beta", cmd_last_beta, **{"--changelog": dict(type=Path, required=True)})
     add("verify-manifest", cmd_verify_manifest, **{"--url": dict(required=True)})
     add("merge-changelog", cmd_merge_changelog, **{"--ours": dict(type=Path, required=True),
