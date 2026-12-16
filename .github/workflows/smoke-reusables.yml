@@ -118,6 +118,8 @@ jobs:
       image_name: smoke-fixture
       dockerfile_path: scripts/tests/fixtures/healthcheck/Dockerfile
       build_context: scripts/tests/fixtures/healthcheck
+      # The fixture's ARG: a cached apk upgrade goes stale and fails the Trivy gate
+      build_args: CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
       platforms: linux/amd64,linux/arm64
       push: false
       smoke_healthcheck: true
