@@ -47,7 +47,8 @@ jobs:
       actions: write
     uses: ./.github/workflows/image-refresh.yml
     with:
-      image: alpine:3.20.0
+      # Docker's AWS copy: Docker Hub locks out GitHub's shared runners at times
+      image: public.ecr.aws/docker/library/alpine:3.20.0
       workflow: smoke-reusables.yml
       dispatch: false
       notify_dry_run: true
