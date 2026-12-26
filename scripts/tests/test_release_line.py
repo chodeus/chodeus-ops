@@ -1,0 +1,212 @@
+"""The release-line action's own step, run in bash on temporary git repositories with a stand-in `gh`; its time limit, run in process."""
+import json
+import os
+import re
+import runpy
+import subprocess
+from pathlib import Path
+
+import pytest
+import yaml
+
+ACTION_DIR = Path(__file__).resolve().parents[2] / ".github/actions/release-line"
+ACTION = yaml.safe_load((ACTION_DIR / "action.yml").read_text())
+STEP = ACTION["runs"]["steps"][0]
+GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
+           "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
+# Answers the one call the step makes from the files a test wrote; any other call fails the step.
+GH = """#!/usr/bin/env bash
+if [ "$*" != "api repos/chodeus/example/releases/latest" ] || [ ! -f "$GH_STATE/gh.code" ]; then
+  echo "unexpected gh call: $*" >&2
+  exit 64
+fi
+cat "$GH_STATE/gh.out"
+cat "$GH_STATE/gh.err" >&2
+exit "$(cat "$GH_STATE/gh.code")"
+"""
+# What `gh api` prints, stdout then stderr, for a repository with no release.
+NO_RELEASE = ('{"message":"Not Found","documentation_url":"https://docs.github.com/rest/releases/releases'
+              '#get-the-latest-release","status":"404"}', "gh: Not Found (HTTP 404)\n")
+A, B, C = (f"@sha256:{digit * 64}" for digit in "abc")
+
+
+def _gh(tmp_path, out, err="", code=0):
+    for name, text in (("out", out), ("err", err), ("code", str(code))):
+        (tmp_path / f"gh.{name}").write_text(text)
+
+
+def _git(cwd, *args):
+    return subprocess.run(["git", *args], cwd=cwd, env={**os.environ, **GIT_ENV},
+                          capture_output=True, text=True, check=True).stdout.strip()
+
+
+def _commit(origin, images, tag=None, path="Dockerfile", text=None):
+    """One commit on the origin's default branch: the Dockerfile with these base images, as the callers write it, or `text`."""
+    if not origin.exists():
+        origin.mkdir()
+        _git(origin, "init", "-q", "-b", "main")
+    args = "".join(f"ARG {name}={value}\n" for name, value in images.items())
+    (origin / path).parent.mkdir(parents=True, exist_ok=True)
+    (origin / path).write_text(text or f"# syntax=docker/dockerfile:1\n{args}FROM --platform=$BUILDPLATFORM ${{BASE_IMAGE}} AS fetch\n"
+                               "ARG TARGETARCH\nARG LATER_IMAGE=never:1\n")
+    _git(origin, "add", "-A")
+    _git(origin, "commit", "-q", "-m", "change")
+    if tag:
+        _git(origin, "tag", "-a", "-m", "release", tag)
+    return _git(origin, "rev-parse", "HEAD")
+
+
+def _act(tmp_path, *fetch_options, **inputs):
+    """Run the step in the checkout actions/checkout makes of the origin; return the run and its outputs."""
+    assert set(inputs) <= set(ACTION["inputs"])
+    work, out, gh = tmp_path / "work", tmp_path / "output", tmp_path / "bin" / "gh"
+    gh.parent.mkdir()
+    gh.write_text(GH)
+    gh.chmod(0o755)
+    _git(tmp_path, "init", "-q", str(work))
+    _git(work, "remote", "add", "origin", (tmp_path / "origin").as_uri())
+    _git(work, "fetch", "-q", *fetch_options, "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*")
+    _git(work, "checkout", "-q", "--detach", "origin/main")
+    known = {f"inputs.{name}": inputs.get(name, spec["default"]) for name, spec in ACTION["inputs"].items()}
+    known.update({"github.token": "a-token", "github.repository": "chodeus/example", "github.event.repository.default_branch": "main"})
+    step_env = {key: next(filter(None, [known[name] for name in re.fullmatch(r"\$\{\{ (.+) \}\}", value)[1].split(" || ")]), "")
+                for key, value in STEP["env"].items()}
+    out.touch()
+    run = subprocess.run(["bash", "-c", STEP["run"]], cwd=work, capture_output=True, text=True, check=False,
+                         env={**os.environ, **GIT_ENV, **step_env, "GITHUB_ACTION_PATH": str(ACTION_DIR),
+                              "GITHUB_OUTPUT": str(out), "GH_STATE": str(tmp_path),
+                              "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"})
+    return run, {name: value for name, _, value in re.findall(r"^(\w+)<<(\w+)\n(.*?)\n\2$", out.read_text(), re.M | re.S)}
+
+
+def test_a_repository_with_no_release_has_nothing_to_build(tmp_path):
+    _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A})
+    _gh(tmp_path, *NO_RELEASE, code=1)
+    run, outputs = _act(tmp_path)
+    assert (run.returncode, run.stdout) == (0, "::notice::This repository has no release yet (drafts and pre-releases do not count), "
+                                               "so there is nothing to build.\n")
+    assert outputs == {"tag": "", "version": "", "sha": "", "build_args": "", "build": "false"}
+
+
+def test_the_newest_release_is_built_with_its_own_base_image_while_the_branch_has_not_moved(tmp_path):
+    sha = _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.2.0")
+    _gh(tmp_path, json.dumps({"tag_name": "v1.2.0", "name": "v1.2.0", "draft": False, "prerelease": False}))
+    run, outputs = _act(tmp_path)
+    assert (run.returncode, run.stdout) == (0, "")
+    assert outputs == {"tag": "v1.2.0", "version": "1.2.0", "sha": sha, "build_args": f"BASE_IMAGE=alpine:3.25{A}", "build": "true"}
+
+
+@pytest.mark.parametrize("released,later,built", [
+    pytest.param("alpine:3.25" + A, ["alpine:3.25" + B], "alpine:3.25" + B, id="a new digest"),
+    pytest.param("alpine:3.25" + A, ["alpine:3.25" + B, "alpine:3.25" + C], "alpine:3.25" + C, id="the newest of two digests"),
+    pytest.param("alpine:3.25" + A, ["alpine:3.26" + B], "alpine:3.26" + B, id="a new minor"),
+    pytest.param("alpine:3.25" + A, ["alpine:3.25" + B, "alpine:4.0" + C], "alpine:3.25" + B, id="a new major waits"),
+    pytest.param("python:3.14-slim" + A, ["python:3.15-slim" + B], "python:3.14-slim" + A, id="a new python minor waits"),
+    pytest.param("docker.io/library/python:3.14-slim" + A, ["docker.io/library/python:3.15-slim" + B],
+                 "docker.io/library/python:3.14-slim" + A, id="python named with its registry waits too"),
+    pytest.param("node:26.13.1-trixie-slim" + A, ["node:26.14.0-trixie-slim" + B], "node:26.14.0-trixie-slim" + B, id="a new node minor"),
+    pytest.param("node:26.13.1-trixie-slim" + A, ["node:26.13.1-alpine" + B], "node:26.13.1-trixie-slim" + A, id="another suffix waits"),
+    pytest.param("debian:trixie-slim" + A, ["debian:trixie-slim" + B, "debian:forky-slim" + C], "debian:trixie-slim" + B,
+                 id="another named tag waits"),
+    pytest.param("alpine:3.25" + A, ["ghcr.io/mirror/alpine:3.25" + B], "alpine:3.25" + A, id="another image name waits"),
+])
+def test_a_base_image_follows_the_default_branch_on_its_own_line_only(tmp_path, released, later, built):
+    origin = tmp_path / "origin"
+    _commit(origin, {"BASE_IMAGE": released}, tag="v1.0.0")
+    for value in later:
+        _commit(origin, {"BASE_IMAGE": value})
+    run, outputs = _act(tmp_path, tag="v1.0.0")
+    waits = f"::notice::BASE_IMAGE: `main` has {later[-1]}. The build of v1.0.0 keeps {built} until the next release."
+    assert (run.returncode, run.stdout.splitlines()) == (0, [] if built == later[-1] else [waits])
+    assert (outputs["build_args"], outputs["build"]) == (f"BASE_IMAGE={built}", "true")
+
+
+@pytest.mark.parametrize("released,later,says,built", [
+    pytest.param({}, {"BASE_IMAGE": "alpine:3.25" + B}, "::warning::Dockerfile of v1.0.0 has no `ARG <NAME>_IMAGE=` line before "
+                 "its first FROM, so its base images wait for the next release.", "", id="no base image is named"),
+    pytest.param({"BASE_IMAGE": "alpine:3.25" + A}, {"RUNTIME_IMAGE": "alpine:3.25" + B}, "::notice::BASE_IMAGE: `main` has no such ARG. "
+                 f"The build of v1.0.0 keeps alpine:3.25{A} until the next release.", f"BASE_IMAGE=alpine:3.25{A}", id="the branch renamed it"),
+])
+def test_a_release_whose_base_image_cannot_follow_the_branch_says_so(tmp_path, released, later, says, built):
+    origin = tmp_path / "origin"
+    _commit(origin, released, tag="v1.0.0")
+    _commit(origin, later)
+    run, outputs = _act(tmp_path, tag="v1.0.0")
+    assert (run.returncode, run.stdout.splitlines()) == (0, [says])
+    assert (outputs["build_args"], outputs["build"]) == (built, "true")
+
+
+def test_only_a_plain_base_image_line_before_the_first_from_counts(tmp_path):
+    text = ('# ARG OLD_IMAGE=old:1\r\nARG PYTHON_VERSION=3.14\r\narg BASE_IMAGE="alpine:3.25"  \r\n'
+            "ARG TOOL_IMAGE=python:${PYTHON_VERSION}-slim\r\nfrom ${BASE_IMAGE}\r\nARG LATER_IMAGE=never:1\r\n")
+    _commit(tmp_path / "origin", {}, tag="v1.0.0", text=text)
+    run, outputs = _act(tmp_path, tag="v1.0.0")
+    assert (run.returncode, run.stdout, outputs["build_args"]) == (0, "", "BASE_IMAGE=alpine:3.25")
+
+
+def test_each_base_image_is_resolved_by_itself_in_a_dockerfile_that_is_not_at_the_root(tmp_path):
+    origin, path = tmp_path / "origin", "deploy/docker/Dockerfile"
+    _commit(origin, {"NODE_IMAGE": "node:26.13.1-trixie-slim" + A, "BASE_IMAGE": "python:3.14-slim" + A}, tag="v2.0.0", path=path)
+    _commit(origin, {"NODE_IMAGE": "node:26.14.0-trixie-slim" + B, "BASE_IMAGE": "python:3.15-slim" + B}, path=path)
+    run, outputs = _act(tmp_path, tag="v2.0.0", dockerfile=path)
+    assert (run.returncode, outputs["build_args"]) == (0, f"BASE_IMAGE=python:3.14-slim{A}\nNODE_IMAGE=node:26.14.0-trixie-slim{B}")
+
+
+def test_a_shallow_checkout_stops_the_step(tmp_path):
+    origin = tmp_path / "origin"
+    _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
+    _commit(origin, {"BASE_IMAGE": "alpine:3.25" + B})
+    run, outputs = _act(tmp_path, "--depth=1", tag="v1.0.0")
+    assert (run.returncode, outputs) == (1, {})
+    assert run.stdout == "::error::This checkout is shallow: give actions/checkout `fetch-depth: 0`.\n"
+
+
+@pytest.mark.parametrize("out,err,code,shown", [
+    ("", "error connecting to api.github.com\n", 1, "error connecting to api.github.com"),
+    ('{"message":"API rate limit exceeded","status":"403"}', "gh: API rate limit exceeded (HTTP 403)\n", 1,
+     "gh: API rate limit exceeded (HTTP 403)"),
+    ('{"name":"v1.0.0"}', "", 0, '{"name":"v1.0.0"}'),
+])
+def test_a_release_lookup_that_does_not_name_a_tag_stops_the_step(tmp_path, out, err, code, shown):
+    _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
+    _gh(tmp_path, out, err, code)
+    run, outputs = _act(tmp_path)
+    assert (run.returncode, outputs) == (1, {})
+    assert run.stdout == f"::error::Could not read the newest release of chodeus/example: {shown}\n"
+
+
+@pytest.mark.parametrize("given,error", [
+    ({"tag": "v9.9.9"}, "This checkout has no tag `v9.9.9`."),
+    ({"tag": "v1.0.0^"}, "`v1.0.0^` is not a tag name."),
+    ({"tag": "v1.0.0", "dockerfile": "deploy/Dockerfile"}, "The release ({sha}) has no deploy/Dockerfile."),
+    ({"tag": "v1.0.0", "branch": "trunk"}, "This checkout has no branch `trunk` of origin: set the `branch` input."),
+])
+def test_a_tag_a_dockerfile_or_a_branch_the_checkout_does_not_have_stops_the_step(tmp_path, given, error):
+    sha = _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
+    run, outputs = _act(tmp_path, **given)
+    assert (run.returncode, outputs) == (1, {})
+    assert run.stdout == f"::error::{error.format(sha=sha)}\n"
+
+
+def test_a_command_that_does_not_answer_stops_the_step(monkeypatch, capsys):
+    def hang(cmd, **options):
+        raise subprocess.TimeoutExpired(cmd, options["timeout"])
+    monkeypatch.setattr(subprocess, "run", hang)
+    code, said = runpy.run_path(str(ACTION_DIR / "release_line.py"))["main"](), capsys.readouterr().out
+    assert (code, said) == (1, "::error::Command '('git', 'rev-parse', '--is-shallow-repository')' timed out after 120 seconds\n")
+
+
+def test_a_message_escapes_what_github_would_decode(tmp_path):
+    origin = tmp_path / "origin"
+    _commit(origin, {"BASE_IMAGE": "alpine:3.25"}, tag="v1.0.0")
+    _commit(origin, {"BASE_IMAGE": "alpine:4.0%0A::error::x"})
+    run, _ = _act(tmp_path, tag="v1.0.0")
+    assert run.stdout == ("::notice::BASE_IMAGE: `main` has alpine:4.0%250A::error::x. "
+                          "The build of v1.0.0 keeps alpine:3.25 until the next release.\n")
+
+
+def test_the_action_declares_the_outputs_the_step_writes(tmp_path):
+    _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
+    _, outputs = _act(tmp_path, tag="v1.0.0")
+    assert {name: spec["value"] for name, spec in ACTION["outputs"].items()} == {
+        name: f"${{{{ steps.{STEP['id']}.outputs.{name} }}}}" for name in outputs}

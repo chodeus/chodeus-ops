@@ -7,6 +7,7 @@ on:
     branches: [main]
     paths:
       - 'scripts/**'
+      - '.github/actions/**'
       - '.github/workflows/unraid-plugin-release.yml'
       - '.github/workflows/unraid-plugin-test-build.yml'
       - '.github/workflows/unraid-plugin-pr-publish.yml'
