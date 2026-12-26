@@ -38,7 +38,7 @@ def say(level: str, text: str) -> None:
 
 
 def base_args(commit: str, dockerfile: str) -> dict[str, str]:
-    """The `ARG <NAME>_IMAGE=` values before the first FROM. Empty when the commit has no such file."""
+    """The `ARG <NAME>_IMAGE=` values before the first FROM that are whole image names. Empty when the commit has no such file."""
     found: dict[str, str] = {}
     if not git("ls-tree", commit, "--", dockerfile):
         return found
@@ -91,7 +91,8 @@ def newest_release(repo: str) -> str | None:
 def report(tag: str, branch: str, dockerfile: str, args: dict[str, str], ahead: dict[str, str]) -> None:
     """Say which base images of the release do not follow the branch."""
     if not args:
-        say("warning", f"{dockerfile} of {tag} has no `ARG <NAME>_IMAGE=` line before its first FROM, so its base images wait for the next release.")
+        say("warning", f"{dockerfile} of {tag} has no `ARG <NAME>_IMAGE=<image>` line before its first FROM whose value is a whole image name "
+                       "(one built from another ARG does not count), so its base images wait for the next release.")
     for name, value in sorted(args.items()):
         there = ahead.get(name)
         if there is None or line(there) != line(value):

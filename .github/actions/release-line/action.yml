@@ -5,7 +5,7 @@ description: >-
 
 inputs:
   dockerfile:
-    description: 'The Dockerfile. Its `ARG <NAME>_IMAGE=<image>` lines before the first `FROM` name the base images.'
+    description: 'The Dockerfile. Its `ARG <NAME>_IMAGE=<image>` lines before the first `FROM` name the base images; a value built from another ARG does not count.'
     default: Dockerfile
   tag:
     description: 'The release tag to build. Empty: the latest release, as GitHub names it (never a draft or a pre-release).'

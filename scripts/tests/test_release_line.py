@@ -122,8 +122,8 @@ def test_a_base_image_follows_the_default_branch_on_its_own_line_only(tmp_path, 
 
 
 @pytest.mark.parametrize("released,later,says,built", [
-    pytest.param({}, {"BASE_IMAGE": "alpine:3.25" + B}, "::warning::Dockerfile of v1.0.0 has no `ARG <NAME>_IMAGE=` line before "
-                 "its first FROM, so its base images wait for the next release.", "", id="no base image is named"),
+    pytest.param({}, {"BASE_IMAGE": "alpine:3.25" + B}, "::warning::Dockerfile of v1.0.0 has no `ARG <NAME>_IMAGE=<image>` line before its first FROM whose value "
+                 "is a whole image name (one built from another ARG does not count), so its base images wait for the next release.", "", id="no base image is named"),
     pytest.param({"BASE_IMAGE": "alpine:3.25" + A}, {"RUNTIME_IMAGE": "alpine:3.25" + B}, "::notice::BASE_IMAGE: `main` has no such ARG. "
                  f"The build of v1.0.0 keeps alpine:3.25{A} until the next release.", f"BASE_IMAGE=alpine:3.25{A}", id="the branch renamed it"),
 ])
