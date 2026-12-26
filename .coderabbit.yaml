@@ -59,7 +59,7 @@ reviews:
         pytest for the scripts, and for `run:` steps lifted out of the workflow files:
         - A test runs the real script, function or workflow step, not a copy of its logic. Flag a fixture that stubs the part that can fail.
         - Tests work in a temp repo with a fake `gh`. None may reach the network, push, or touch a real checkout.
-    - path: "{default.json,templates/*.json}"
+    - path: "{default.json,release-line.json,templates/*.json}"
       instructions: |-
         Shared Renovate and release-please defaults inherited by other repos:
         - Automerge must not cover a base-image, runtime or toolchain major jump — green checks on a config-only PR do not prove the image still builds.
