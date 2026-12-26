@@ -13,9 +13,8 @@ on:
       - '.github/workflows/unraid-plugin-release.yml'
       - '.github/workflows/unraid-plugin-test-build.yml'
       - '.github/workflows/unraid-plugin-pr-publish.yml'
-      - 'templates/caller-unraid-plugin-pr-publish.yml'
       - '.github/workflows/unraid-plugin-pr-build.yml'
-      - 'templates/caller-unraid-plugin-pr-build.yml'
+      - 'templates/**'
       - '.github/workflows/scripts-tests.yml'
   # No paths filter: `pytest` must report on every pull request, or it cannot be a required check.
   pull_request:
@@ -31,6 +30,9 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          # test_templates.py reads each template's pinned commit.
+          fetch-depth: 0
 
       - name: Set up Python
         uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0

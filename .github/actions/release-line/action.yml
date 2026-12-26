@@ -16,7 +16,7 @@ inputs:
   before:
     description: >-
       On a push: `github.event.before`. A push onto a commit that had the release already, and that changed no base image
-      the build takes, gives `build` false. Empty: no such check.
+      the build takes, gives `build` false. Empty, or `tag` is given: no such check.
     default: ''
 
 outputs:
@@ -33,7 +33,7 @@ outputs:
     description: 'One `<NAME>_IMAGE=<value>` line for each base image that the Dockerfile of the release names.'
     value: ${{ steps.run.outputs.build_args }}
   build:
-    description: '`false` when the repository has no release, or `before` had the release already and the push changed no base image the build takes. Else `true`.'
+    description: '`false` when the repository has no release, or no `tag` was given and `before` had the release already and the push changed no base image the build takes. Else `true`.'
     value: ${{ steps.run.outputs.build }}
 
 runs:
