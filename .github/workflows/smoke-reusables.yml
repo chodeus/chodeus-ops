@@ -41,8 +41,8 @@ jobs:
       actions: write
     uses: ./.github/workflows/image-refresh.yml
     with:
-      # Docker's AWS copy: Docker Hub locks out GitHub's shared runners at times
-      image: public.ecr.aws/docker/library/alpine:3.20.0
+      # From GHCR, pinned: Docker Hub and Amazon's copy of it both refuse GitHub's shared runners at times
+      image: ghcr.io/containerd/alpine:3.14.0@sha256:adab3844f497ab9171f070d4cae4114b5aec565ac772e2f2579405b78be67c96
       workflow: smoke-reusables.yml
       dispatch: false
       notify_dry_run: true
