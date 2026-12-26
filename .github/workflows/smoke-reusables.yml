@@ -119,6 +119,8 @@ jobs:
       push: false
       smoke_healthcheck: true
       smoke_timeout: 60
+      # The fixture's script builds FROM the scanned image, which only the runner's own builder can do.
+      test_script: scripts/tests/fixtures/healthcheck/test.sh
 
   # A build with `ref`, here the run's own commit: `plan`, the checkout of a given commit and the leg's own id.
   smoke-docker-build-ref:

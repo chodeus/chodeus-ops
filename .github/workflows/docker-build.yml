@@ -83,6 +83,16 @@ on:
         required: false
         type: number
         default: 120
+      test_script:
+        description: "A script in the caller's repository, as a path from its root. Each scan leg runs it with the image it scans as the only argument; a run that fails stops the leg, so nothing is pushed. It runs with the runner's own Docker builder, so a `docker build` in it can start FROM that image. Empty: no test."
+        required: false
+        type: string
+        default: ''
+      test_timeout_minutes:
+        description: 'Minutes that one run of test_script may take.'
+        required: false
+        type: number
+        default: 15
     secrets:
       DISCORD_WEBHOOK_URL:
         required: false
@@ -318,6 +328,25 @@ jobs:
           sarif_file: trivy-image.sarif
           # Per leg, target included: a repeated category in one run fails the upload.
           category: trivy-image-${{ matrix.id }}
+
+      # Last in the leg, so a failed test leaves the scan's report and upload as they are.
+      - name: Test the image (test_script)
+        id: test
+        if: ${{ inputs.test_script != '' }}
+        timeout-minutes: ${{ inputs.test_timeout_minutes }}
+        env:
+          SCRIPT: ${{ inputs.test_script }}
+          IMAGE: chodeus-scan:${{ github.sha }}
+          # The runner's own builder, which sees the loaded image. The one that Buildx set up cannot.
+          BUILDX_BUILDER: default
+        run: |
+          set -euo pipefail
+          script="./${SCRIPT}"
+          if [ ! -f "$script" ] || [ ! -x "$script" ]; then
+            echo "::error::test_script '${SCRIPT}' is not an executable file in the checkout of this build."
+            exit 1
+          fi
+          "$script" "$IMAGE"
 
   build:
     needs: [plan, scan]

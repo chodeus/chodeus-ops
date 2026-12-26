@@ -19,6 +19,7 @@ WORKFLOW = yaml.safe_load(TEXT)
 INPUTS = WORKFLOW[True]["workflow_call"]["inputs"]
 PLAN = next(step for step in WORKFLOW["jobs"]["plan"]["steps"] if step.get("id") == "split")
 DECIDE = next(step for step in WORKFLOW["jobs"]["build"]["steps"] if step.get("id") == "decide")
+TEST = next(step for step in WORKFLOW["jobs"]["scan"]["steps"] if step.get("id") == "test")
 RUNNER = {"GITHUB_REPOSITORY": "Chodeus/Example", "GITHUB_REPOSITORY_OWNER": "Chodeus"}
 # The hash in a leg's id, which every caller's cache scope and scan category carry.
 SUM = hashlib.sha256(b"Example\0\0").hexdigest()[:8]
@@ -43,13 +44,13 @@ NO_LIMIT = '#!/usr/bin/env bash\necho "$1" >> "$TOOLS/limits"\nshift\nexec "$@"\
 
 
 def _step(step, cwd, context=None, **inputs):
-    """The step's exit code, what it printed and its outputs: `env:` filled from `inputs` or their defaults, any other value from `context`."""
+    """The step's exit code, what it printed and its outputs: `env:` filled from `inputs` or their defaults, a plain value kept, any other from `context`."""
     context = context or {}
     assert set(inputs) <= set(INPUTS) and set(context) <= set(step["env"])
     env = {}
     for name, value in step["env"].items():
         named = re.fullmatch(r"\$\{\{ inputs\.(\w+) \}\}", value)
-        env[name] = str(inputs.get(named[1], INPUTS[named[1]]["default"])) if named else context.get(name, "")
+        env[name] = str(inputs.get(named[1], INPUTS[named[1]]["default"])) if named else context.get(name, "" if "${{" in value else value)
     out = cwd / "github-output"
     out.write_text("")
     done = subprocess.run(["bash", "-c", step["run"]], cwd=cwd, env={**os.environ, **GIT_ENV, **RUNNER, **env, "GITHUB_OUTPUT": str(out)},
@@ -263,6 +264,33 @@ def test_a_version_that_is_no_plain_release_is_checked_against_no_tag(clone, fla
     got = _decide(work, release, {"SHA": run}, ref=release, latest="false", release_version="1.2.3-rc.1")
     rules = [rule.replace("1.2.3", "1.2.3-rc.1") for rule in RELEASED]
     assert (got, (flaky / "git.calls").read_text()) == ((0, "", rules, {"built": release, "tagged": "true"}), "")
+
+
+def _script(checkout, body, mode=0o755, name="tests/check.sh"):
+    """The file `name` in the checkout, with `body` after its bash line."""
+    path = checkout / name
+    path.parent.mkdir(exist_ok=True)
+    path.write_text(f"#!/usr/bin/env bash\n{body}\n")
+    path.chmod(mode)
+
+
+@pytest.mark.parametrize("given", ["tests/check.sh", "check.sh"])
+def test_the_test_script_gets_the_image_and_the_runners_own_builder(tmp_path, given):
+    _script(tmp_path, 'echo "$# $1 $BUILDX_BUILDER"', name=given)
+    assert _step(TEST, tmp_path, {"IMAGE": "chodeus-scan:abc"}, test_script=given) == (0, "1 chodeus-scan:abc default", {})
+
+
+def test_a_test_script_that_fails_stops_the_leg_with_its_own_code(tmp_path):
+    _script(tmp_path, "echo the check failed\nexit 3")
+    assert _step(TEST, tmp_path, {"IMAGE": "chodeus-scan:abc"}, test_script="tests/check.sh") == (3, "the check failed", {})
+
+
+@pytest.mark.parametrize("given,mode", [("tests/check.sh", None), ("tests/check.sh", 0o644), ("tests", 0o755)])
+def test_a_test_script_that_is_no_executable_file_stops_the_leg(tmp_path, given, mode):
+    if mode:
+        _script(tmp_path, "echo ran", mode)
+    said = f"::error::test_script '{given}' is not an executable file in the checkout of this build."
+    assert _step(TEST, tmp_path, {"IMAGE": "chodeus-scan:abc"}, test_script=given) == (1, said, {})
 
 
 def test_every_checkout_takes_the_given_ref():
