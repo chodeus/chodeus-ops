@@ -17,8 +17,40 @@ permissions:
 
 jobs:
   release:
-    uses: chodeus/chodeus-ops/.github/workflows/release-please.yml@cbd544d21103cfe854c8e0ec717ee2be4f097ad7 # main
+    uses: chodeus/chodeus-ops/.github/workflows/release-please.yml@2c357d38693d9d640573e42f7768d209c2d55399 # main
     secrets:
       DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
     # with:
     #   automerge: true   # also add a schedule trigger; needs required checks that always report on PRs
+
+  # With latest.yml (caller-latest.yml), uncomment this job: a tag that GITHUB_TOKEN pushed starts no workflow, so the
+  # build of the release, which writes its version tags, is called from here.
+  # latest:
+  #   needs: release
+  #   if: needs.release.outputs.release_created == 'true'
+  #   # The union of what latest.yml's jobs declare; the workflow default above has no packages: write.
+  #   permissions:
+  #     contents: read
+  #     packages: write
+  #     security-events: write
+  #   uses: ./.github/workflows/latest.yml
+  #   with:
+  #     tag: ${{ needs.release.outputs.tag_name }}
+  #   secrets:
+  #     DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+  # With `automerge: true`, uncomment this one too and name the workflow that builds the branch: a release PR that
+  # GITHUB_TOKEN merged starts no push run, so the branch's image gets the release commit from here.
+  # main:
+  #   needs: release
+  #   if: needs.release.outputs.release_created == 'true'
+  #   permissions:
+  #     actions: write
+  #   runs-on: ubuntu-latest
+  #   steps:
+  #     - name: Start the build of the branch
+  #       env:
+  #         GH_TOKEN: ${{ github.token }}
+  #         GH_REPO: ${{ github.repository }}
+  #         BRANCH: ${{ github.event.repository.default_branch }}
+  #       run: gh workflow run docker-publish.yml --ref "$BRANCH"

@@ -144,7 +144,8 @@ def report(tag: str, branch: str, dockerfile: str, args: dict[str, str], ahead: 
 def plan() -> dict[str, str]:
     """The step's outputs: the release and its base images, with `build` false when there is nothing to build."""
     repo, branch, dockerfile, before = (os.environ[name] for name in ("GH_REPO", "BRANCH", "DOCKERFILE", "BEFORE"))
-    tag = os.environ["TAG"] or patient(lambda: newest_release(repo))
+    named = os.environ["TAG"]
+    tag = named or patient(lambda: newest_release(repo))
     if not tag:
         say("notice", "This repository has no release yet (drafts and pre-releases do not count), so there is nothing to build.")
         return {"tag": "", "version": "", "sha": "", "build_args": "", "build": "false"}
@@ -156,7 +157,8 @@ def plan() -> dict[str, str]:
     sha = found.stdout.strip()
     head, args = followed(sha, branch, dockerfile)
     report(tag, branch, dockerfile, args, base_args(head, dockerfile))
-    build = not pushed_nothing(sha, before, dockerfile, args)
+    # A release that the run names is built whatever its push changed.
+    build = bool(named) or not pushed_nothing(sha, before, dockerfile, args)
     if not build:
         say("notice", f"This push changed no base image that the build of {tag} takes, so there is nothing to build.")
     return {"tag": tag, "version": tag.removeprefix("v"), "sha": sha,

@@ -267,7 +267,8 @@ def test_a_push_is_built_unless_it_is_known_to_have_changed_no_base_image_the_bu
     sha = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
     earlier = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + B})
     _commit(origin, pushed)
-    run, outputs = _act(tmp_path, tag="v1.0.0", before=before or earlier)
+    _answer(tmp_path, "gh", json.dumps({"tag_name": "v1.0.0"}))
+    run, outputs = _act(tmp_path, before=before or earlier)
     assert (run.returncode, run.stdout.splitlines()) == (0, says)
     assert outputs == {"tag": "v1.0.0", "version": "1.0.0", "sha": sha, "build_args": f"BASE_IMAGE={built}",
                        "build": str(NOTHING not in says).lower()}
@@ -277,6 +278,17 @@ def test_a_push_that_brings_the_release_itself_is_built(tmp_path):
     origin = tmp_path / "origin"
     before = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A})
     sha = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A, "APP_VERSION": "2"}, tag="v1.0.0")
+    _answer(tmp_path, "gh", json.dumps({"tag_name": "v1.0.0"}))
+    run, outputs = _act(tmp_path, before=before)
+    assert (run.returncode, run.stdout) == (0, "")
+    assert outputs == {"tag": "v1.0.0", "version": "1.0.0", "sha": sha, "build_args": f"BASE_IMAGE=alpine:3.25{A}", "build": "true"}
+
+
+def test_a_release_that_the_run_names_is_built_whatever_its_push_changed(tmp_path):
+    origin = tmp_path / "origin"
+    sha = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
+    before = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A, "APP_VERSION": "2"})
+    _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A, "APP_VERSION": "3"})
     run, outputs = _act(tmp_path, tag="v1.0.0", before=before)
     assert (run.returncode, run.stdout) == (0, "")
     assert outputs == {"tag": "v1.0.0", "version": "1.0.0", "sha": sha, "build_args": f"BASE_IMAGE=alpine:3.25{A}", "build": "true"}
@@ -287,10 +299,11 @@ def test_a_push_that_brings_the_release_itself_is_built(tmp_path):
     ({"tag": "v1.0.0^"}, "`v1.0.0^` is not a tag name."),
     ({"tag": "v1.0.0", "dockerfile": "deploy/Dockerfile"}, "The release ({sha}) has no deploy/Dockerfile."),
     ({"tag": "v1.0.0", "branch": "trunk"}, "This checkout has no branch `trunk` of origin: set the `branch` input."),
-    ({"tag": "v1.0.0", "before": "main"}, "`main` is not a commit id: `before` takes `github.event.before`."),
+    ({"before": "main"}, "`main` is not a commit id: `before` takes `github.event.before`."),
 ])
 def test_an_input_the_checkout_cannot_answer_stops_the_step(tmp_path, given, error):
     sha = _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
+    _answer(tmp_path, "gh", json.dumps({"tag_name": "v1.0.0"}))
     run, outputs = _act(tmp_path, **given)
     assert (run.returncode, outputs) == (1, {})
     assert run.stdout == f"::error::{error.format(sha=sha)}\n"
