@@ -15,20 +15,24 @@ ACTION = yaml.safe_load((ACTION_DIR / "action.yml").read_text())
 STEP = ACTION["runs"]["steps"][0]
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
            "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
-# Answers the one call the step makes from the files a test wrote, after `gh.drops` dropped connections; any other call fails the step.
-GH = """#!/usr/bin/env bash
-if [ "$*" != "api repos/chodeus/example/releases/latest" ] || [ ! -f "$GH_STATE/gh.code" ]; then
-  echo "unexpected gh call: $*" >&2
+# The one call each tool gets from a step.
+CALLS = {"gh": "api repos/chodeus/example/releases/latest",
+         "docker": "buildx imagetools inspect ghcr.io/chodeus/example:latest --format {{json .Image}}"}
+# A tool that answers its one call from the files a test wrote, after `<tool>.drops` dropped connections; any other call fails the step.
+STAND_IN = """#!/usr/bin/env bash
+tool=$(basename "$0")
+if [ "$*" != "$(cat "$ANSWERS/$tool.call")" ] || [ ! -f "$ANSWERS/$tool.code" ]; then
+  echo "unexpected $tool call: $*" >&2
   exit 64
 fi
-echo call >> "$GH_STATE/gh.calls"
-if [ "$(wc -l < "$GH_STATE/gh.calls")" -le "$(cat "$GH_STATE/gh.drops")" ]; then
-  echo "error connecting to api.github.com" >&2
+echo call >> "$ANSWERS/$tool.calls"
+if [ "$(wc -l < "$ANSWERS/$tool.calls")" -le "$(cat "$ANSWERS/$tool.drops")" ]; then
+  echo "connection reset by peer" >&2
   exit 1
 fi
-cat "$GH_STATE/gh.out"
-cat "$GH_STATE/gh.err" >&2
-exit "$(cat "$GH_STATE/gh.code")"
+cat "$ANSWERS/$tool.out"
+cat "$ANSWERS/$tool.err" >&2
+exit "$(cat "$ANSWERS/$tool.code")"
 """
 # What `gh api` prints, stdout then stderr, for a repository with no release.
 NO_RELEASE = ('{"message":"Not Found","documentation_url":"https://docs.github.com/rest/releases/releases'
@@ -36,9 +40,9 @@ NO_RELEASE = ('{"message":"Not Found","documentation_url":"https://docs.github.c
 A, B, C = (f"@sha256:{digit * 64}" for digit in "abc")
 
 
-def _gh(tmp_path, out, err="", code=0, drops=0):
+def _answer(tmp_path, tool, out, err="", code=0, drops=0):
     for name, text in (("out", out), ("err", err), ("code", str(code)), ("drops", str(drops))):
-        (tmp_path / f"gh.{name}").write_text(text)
+        (tmp_path / f"{tool}.{name}").write_text(text)
 
 
 def _git(cwd, *args):
@@ -62,24 +66,28 @@ def _commit(origin, images, tag=None, path="Dockerfile", text=None):
     return _git(origin, "rev-parse", "HEAD")
 
 
-def _stage(tmp_path, *fetch_options, **inputs):
-    """The checkout actions/checkout makes of the origin, the step's output file, and the environment the action gives the step."""
-    assert set(inputs) <= set(ACTION["inputs"])
-    work, out, gh = tmp_path / "work", tmp_path / "output", tmp_path / "bin" / "gh"
-    gh.parent.mkdir()
-    gh.write_text(GH)
-    gh.chmod(0o755)
+def _stage(tmp_path, *fetch_options, action=ACTION_DIR, at="origin/main", **inputs):
+    """The checkout actions/checkout makes of the origin at `at`, the step of `action`, its output file, and the environment it gets."""
+    spec = yaml.safe_load((action / "action.yml").read_text())
+    assert set(inputs) <= set(spec["inputs"])
+    work, out, tools = tmp_path / "work", tmp_path / "output", tmp_path / "bin"
+    tools.mkdir()
+    for tool, call in CALLS.items():
+        (tools / tool).write_text(STAND_IN)
+        (tools / tool).chmod(0o755)
+        (tmp_path / f"{tool}.call").write_text(call)
     _git(tmp_path, "init", "-q", str(work))
     _git(work, "remote", "add", "origin", (tmp_path / "origin").as_uri())
     _git(work, "fetch", "-q", *fetch_options, "origin", "+refs/heads/*:refs/remotes/origin/*", "+refs/tags/*:refs/tags/*")
-    _git(work, "checkout", "-q", "--detach", "origin/main")
-    known = {f"inputs.{name}": inputs.get(name, spec["default"]) for name, spec in ACTION["inputs"].items()}
+    _git(work, "checkout", "-q", "--detach", at)
+    known = {f"inputs.{name}": inputs.get(name, one.get("default", "")) for name, one in spec["inputs"].items()}
     known.update({"github.token": "a-token", "github.repository": "chodeus/example", "github.event.repository.default_branch": "main"})
+    step = spec["runs"]["steps"][0]
     step_env = {key: next(filter(None, [known[name] for name in re.fullmatch(r"\$\{\{ (.+) \}\}", value)[1].split(" || ")]), "")
-                for key, value in STEP["env"].items()}
+                for key, value in step["env"].items()}
     out.touch()
-    return work, out, {**os.environ, **GIT_ENV, **step_env, "GITHUB_ACTION_PATH": str(ACTION_DIR), "GITHUB_OUTPUT": str(out),
-                       "GH_STATE": str(tmp_path), "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+    return work, out, step, {**os.environ, **GIT_ENV, **step_env, "GITHUB_ACTION_PATH": str(action), "GITHUB_OUTPUT": str(out),
+                             "ANSWERS": str(tmp_path), "PATH": f"{tools}{os.pathsep}{os.environ['PATH']}"}
 
 
 def _written(out):
@@ -87,27 +95,30 @@ def _written(out):
 
 
 def _act(tmp_path, *fetch_options, **inputs):
-    """Run the step as the action does; return the run and its outputs."""
-    work, out, env = _stage(tmp_path, *fetch_options, **inputs)
-    return subprocess.run(["bash", "-c", STEP["run"]], cwd=work, capture_output=True, text=True, check=False, env=env), _written(out)
+    """Run the step as its action does; return the run and its outputs."""
+    work, out, step, env = _stage(tmp_path, *fetch_options, **inputs)
+    return subprocess.run(["bash", "-c", step["run"]], cwd=work, capture_output=True, text=True, check=False, env=env), _written(out)
 
 
 def _act_without_waiting(tmp_path, monkeypatch, capsys, **inputs):
     """Run the step's script in process with its pauses only recorded; return its exit code, messages, pauses and outputs."""
-    work, out, env = _stage(tmp_path, **inputs)
+    work, out, step, env = _stage(tmp_path, **inputs)
+    script = Path(env["GITHUB_ACTION_PATH"], re.fullmatch(r'python3 "\$GITHUB_ACTION_PATH/(.+)"', step["run"])[1])
     sleep, pauses = time.sleep, []
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.chdir(work)
+    monkeypatch.syspath_prepend(str(script.resolve().parent))
     # subprocess waits for a child through time.sleep too, a few milliseconds at a time: those waits stay real.
     monkeypatch.setattr(time, "sleep", lambda seconds: pauses.append(seconds) if seconds >= 1 else sleep(seconds))
-    code = runpy.run_path(str(ACTION_DIR / "release_line.py"))["main"]()
-    return code, capsys.readouterr().out.splitlines(), pauses, _written(out)
+    with pytest.raises(SystemExit) as stop:
+        runpy.run_path(str(script), run_name="__main__")
+    return stop.value.code, capsys.readouterr().out.splitlines(), pauses, _written(out)
 
 
 def test_a_repository_with_no_release_has_nothing_to_build(tmp_path):
     _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A})
-    _gh(tmp_path, *NO_RELEASE, code=1)
+    _answer(tmp_path, "gh", *NO_RELEASE, code=1)
     run, outputs = _act(tmp_path)
     assert (run.returncode, run.stdout) == (0, "::notice::This repository has no release yet (drafts and pre-releases do not count), "
                                                "so there is nothing to build.\n")
@@ -116,7 +127,7 @@ def test_a_repository_with_no_release_has_nothing_to_build(tmp_path):
 
 def test_the_newest_release_is_built_with_its_own_base_image_while_the_branch_has_not_moved(tmp_path):
     sha = _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.2.0")
-    _gh(tmp_path, json.dumps({"tag_name": "v1.2.0", "name": "v1.2.0", "draft": False, "prerelease": False}))
+    _answer(tmp_path, "gh", json.dumps({"tag_name": "v1.2.0", "name": "v1.2.0", "draft": False, "prerelease": False}))
     run, outputs = _act(tmp_path)
     assert (run.returncode, run.stdout) == (0, "")
     assert outputs == {"tag": "v1.2.0", "version": "1.2.0", "sha": sha, "build_args": f"BASE_IMAGE=alpine:3.25{A}", "build": "true"}
@@ -195,7 +206,7 @@ def test_a_shallow_checkout_stops_the_step(tmp_path):
 ])
 def test_a_release_lookup_that_names_no_tag_in_three_tries_stops_the_step(tmp_path, monkeypatch, capsys, out, err, code, shown):
     _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
-    _gh(tmp_path, out, err, code)
+    _answer(tmp_path, "gh", out, err, code)
     failed = f"Could not read the newest release of chodeus/example: {shown}"
     done, calls = _act_without_waiting(tmp_path, monkeypatch, capsys), (tmp_path / "gh.calls").read_text().count("call")
     assert (done, calls) == ((1, [f"::notice::{failed} (the next try is in 5 seconds)", f"::notice::{failed} (the next try is in 15 seconds)",
@@ -204,8 +215,8 @@ def test_a_release_lookup_that_names_no_tag_in_three_tries_stops_the_step(tmp_pa
 
 def test_a_release_lookup_that_answers_on_its_third_try_is_used(tmp_path, monkeypatch, capsys):
     sha = _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.2.0")
-    _gh(tmp_path, json.dumps({"tag_name": "v1.2.0"}), drops=2)
-    failed = "::notice::Could not read the newest release of chodeus/example: error connecting to api.github.com"
+    _answer(tmp_path, "gh", json.dumps({"tag_name": "v1.2.0"}), drops=2)
+    failed = "::notice::Could not read the newest release of chodeus/example: connection reset by peer"
     done = _act_without_waiting(tmp_path, monkeypatch, capsys)
     assert done == (0, [f"{failed} (the next try is in 5 seconds)", f"{failed} (the next try is in 15 seconds)"], [5, 15],
                     {"tag": "v1.2.0", "version": "1.2.0", "sha": sha, "build_args": f"BASE_IMAGE=alpine:3.25{A}", "build": "true"})
@@ -213,7 +224,7 @@ def test_a_release_lookup_that_answers_on_its_third_try_is_used(tmp_path, monkey
 
 def test_a_release_lookup_that_does_not_answer_is_tried_again(tmp_path, monkeypatch, capsys):
     sha = _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.2.0")
-    _gh(tmp_path, json.dumps({"tag_name": "v1.2.0"}))
+    _answer(tmp_path, "gh", json.dumps({"tag_name": "v1.2.0"}))
     answer, hung = subprocess.run, []
 
     def hang_once(cmd, **options):

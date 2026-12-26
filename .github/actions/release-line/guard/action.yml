@@ -1,0 +1,36 @@
+name: Release line guard
+description: >-
+  Says whether a build of a release may move `latest`: not back to an earlier commit, and not with base images the
+  branch has changed since. The job checks the built commit out first, with `fetch-depth: 0`, and is logged in to the registry.
+  The answer holds until another build moves `latest`: the job that pushes calls this, in a concurrency group that all such builds share.
+
+inputs:
+  image:
+    description: 'The image without a tag, for example `ghcr.io/owner/name`. The step reads its `latest` tag.'
+    required: true
+  build_args:
+    description: 'The build arguments of this build, one `NAME=value` to a line: the `build_args` output of `release-line`.'
+    default: ''
+  dockerfile:
+    description: 'The Dockerfile, as `release-line` got it.'
+    default: Dockerfile
+  branch:
+    description: 'The branch the base images follow. Empty: the default branch, as the event of the run names it.'
+    default: ''
+
+outputs:
+  latest:
+    description: '`true` when this build may move `latest`, else `false`.'
+    value: ${{ steps.run.outputs.latest }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        IMAGE: ${{ inputs.image }}
+        BUILD_ARGS: ${{ inputs.build_args }}
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        BRANCH: ${{ inputs.branch || github.event.repository.default_branch }}
+      run: python3 "$GITHUB_ACTION_PATH/../guard.py"
