@@ -1,4 +1,4 @@
-"""The smoke workflow's own gate step, run in bash against the job results GitHub hands it."""
+"""The smoke workflow's own gate step, run in bash on job results in the shape GitHub hands it."""
 import json
 import os
 import subprocess
