@@ -13,10 +13,13 @@ inputs:
   branch:
     description: 'The branch the base images follow. Empty: the default branch, as the event of the run names it.'
     default: ''
+  before:
+    description: 'On a push: `github.event.before`. A push that changed no base image the build takes gives `build` false. Empty: no such check.'
+    default: ''
 
 outputs:
   tag:
-    description: 'The release tag. Empty when there is no release to build.'
+    description: 'The release tag. Empty when the repository has no release.'
     value: ${{ steps.run.outputs.tag }}
   version:
     description: 'The tag without its leading `v`.'
@@ -28,7 +31,7 @@ outputs:
     description: 'One `<NAME>_IMAGE=<value>` line for each base image that the Dockerfile of the release names.'
     value: ${{ steps.run.outputs.build_args }}
   build:
-    description: '`true` when there is a release to build, else `false`.'
+    description: '`false` when the repository has no release, or the push that `before` names changed no base image the build takes. Else `true`.'
     value: ${{ steps.run.outputs.build }}
 
 runs:
@@ -40,6 +43,7 @@ runs:
         DOCKERFILE: ${{ inputs.dockerfile }}
         TAG: ${{ inputs.tag }}
         BRANCH: ${{ inputs.branch || github.event.repository.default_branch }}
+        BEFORE: ${{ inputs.before }}
         GH_TOKEN: ${{ github.token }}
         GH_REPO: ${{ github.repository }}
       run: python3 "$GITHUB_ACTION_PATH/release_line.py"

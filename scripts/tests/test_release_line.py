@@ -1,9 +1,10 @@
-"""The release-line action's own step, run in bash on temporary git repositories with a stand-in `gh`; its time limit, run in process."""
+"""The release-line action's step, run in bash on temporary git repositories with a stand-in `gh`; its time limit and pauses, run in process."""
 import json
 import os
 import re
 import runpy
 import subprocess
+import time
 from pathlib import Path
 
 import pytest
@@ -14,11 +15,16 @@ ACTION = yaml.safe_load((ACTION_DIR / "action.yml").read_text())
 STEP = ACTION["runs"]["steps"][0]
 GIT_ENV = {"GIT_CONFIG_GLOBAL": os.devnull, "GIT_CONFIG_SYSTEM": os.devnull, "GIT_AUTHOR_NAME": "t", "GIT_COMMITTER_NAME": "t",
            "GIT_AUTHOR_EMAIL": "t@example.invalid", "GIT_COMMITTER_EMAIL": "t@example.invalid"}
-# Answers the one call the step makes from the files a test wrote; any other call fails the step.
+# Answers the one call the step makes from the files a test wrote, after `gh.drops` dropped connections; any other call fails the step.
 GH = """#!/usr/bin/env bash
 if [ "$*" != "api repos/chodeus/example/releases/latest" ] || [ ! -f "$GH_STATE/gh.code" ]; then
   echo "unexpected gh call: $*" >&2
   exit 64
+fi
+echo call >> "$GH_STATE/gh.calls"
+if [ "$(wc -l < "$GH_STATE/gh.calls")" -le "$(cat "$GH_STATE/gh.drops")" ]; then
+  echo "error connecting to api.github.com" >&2
+  exit 1
 fi
 cat "$GH_STATE/gh.out"
 cat "$GH_STATE/gh.err" >&2
@@ -30,8 +36,8 @@ NO_RELEASE = ('{"message":"Not Found","documentation_url":"https://docs.github.c
 A, B, C = (f"@sha256:{digit * 64}" for digit in "abc")
 
 
-def _gh(tmp_path, out, err="", code=0):
-    for name, text in (("out", out), ("err", err), ("code", str(code))):
+def _gh(tmp_path, out, err="", code=0, drops=0):
+    for name, text in (("out", out), ("err", err), ("code", str(code)), ("drops", str(drops))):
         (tmp_path / f"gh.{name}").write_text(text)
 
 
@@ -56,8 +62,8 @@ def _commit(origin, images, tag=None, path="Dockerfile", text=None):
     return _git(origin, "rev-parse", "HEAD")
 
 
-def _act(tmp_path, *fetch_options, **inputs):
-    """Run the step in the checkout actions/checkout makes of the origin; return the run and its outputs."""
+def _stage(tmp_path, *fetch_options, **inputs):
+    """The checkout actions/checkout makes of the origin, the step's output file, and the environment the action gives the step."""
     assert set(inputs) <= set(ACTION["inputs"])
     work, out, gh = tmp_path / "work", tmp_path / "output", tmp_path / "bin" / "gh"
     gh.parent.mkdir()
@@ -72,11 +78,30 @@ def _act(tmp_path, *fetch_options, **inputs):
     step_env = {key: next(filter(None, [known[name] for name in re.fullmatch(r"\$\{\{ (.+) \}\}", value)[1].split(" || ")]), "")
                 for key, value in STEP["env"].items()}
     out.touch()
-    run = subprocess.run(["bash", "-c", STEP["run"]], cwd=work, capture_output=True, text=True, check=False,
-                         env={**os.environ, **GIT_ENV, **step_env, "GITHUB_ACTION_PATH": str(ACTION_DIR),
-                              "GITHUB_OUTPUT": str(out), "GH_STATE": str(tmp_path),
-                              "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"})
-    return run, {name: value for name, _, value in re.findall(r"^(\w+)<<(\w+)\n(.*?)\n\2$", out.read_text(), re.M | re.S)}
+    return work, out, {**os.environ, **GIT_ENV, **step_env, "GITHUB_ACTION_PATH": str(ACTION_DIR), "GITHUB_OUTPUT": str(out),
+                       "GH_STATE": str(tmp_path), "PATH": f"{tmp_path / 'bin'}{os.pathsep}{os.environ['PATH']}"}
+
+
+def _written(out):
+    return {name: value for name, _, value in re.findall(r"^(\w+)<<(\w+)\n(.*?)\n\2$", out.read_text(), re.M | re.S)}
+
+
+def _act(tmp_path, *fetch_options, **inputs):
+    """Run the step as the action does; return the run and its outputs."""
+    work, out, env = _stage(tmp_path, *fetch_options, **inputs)
+    return subprocess.run(["bash", "-c", STEP["run"]], cwd=work, capture_output=True, text=True, check=False, env=env), _written(out)
+
+
+def _act_without_waiting(tmp_path, monkeypatch, capsys, **inputs):
+    """Run the step's script in process with its pauses only recorded; return its exit code, messages, pauses and outputs."""
+    work, out, env = _stage(tmp_path, **inputs)
+    pauses = []
+    for name, value in env.items():
+        monkeypatch.setenv(name, value)
+    monkeypatch.chdir(work)
+    monkeypatch.setattr(time, "sleep", pauses.append)
+    code = runpy.run_path(str(ACTION_DIR / "release_line.py"))["main"]()
+    return code, capsys.readouterr().out.splitlines(), pauses, _written(out)
 
 
 def test_a_repository_with_no_release_has_nothing_to_build(tmp_path):
@@ -167,12 +192,57 @@ def test_a_shallow_checkout_stops_the_step(tmp_path):
      "gh: API rate limit exceeded (HTTP 403)"),
     ('{"name":"v1.0.0"}', "", 0, '{"name":"v1.0.0"}'),
 ])
-def test_a_release_lookup_that_does_not_name_a_tag_stops_the_step(tmp_path, out, err, code, shown):
+def test_a_release_lookup_that_names_no_tag_in_three_tries_stops_the_step(tmp_path, monkeypatch, capsys, out, err, code, shown):
     _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
     _gh(tmp_path, out, err, code)
-    run, outputs = _act(tmp_path)
-    assert (run.returncode, outputs) == (1, {})
-    assert run.stdout == f"::error::Could not read the newest release of chodeus/example: {shown}\n"
+    failed = f"Could not read the newest release of chodeus/example: {shown}"
+    done, calls = _act_without_waiting(tmp_path, monkeypatch, capsys), (tmp_path / "gh.calls").read_text().count("call")
+    assert (done, calls) == ((1, [f"::notice::{failed} (the next try is in 5 seconds)", f"::notice::{failed} (the next try is in 15 seconds)",
+                                  f"::error::{failed}"], [5, 15], {}), 3)
+
+
+def test_a_release_lookup_that_answers_on_its_third_try_is_used(tmp_path, monkeypatch, capsys):
+    sha = _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.2.0")
+    _gh(tmp_path, json.dumps({"tag_name": "v1.2.0"}), drops=2)
+    failed = "::notice::Could not read the newest release of chodeus/example: error connecting to api.github.com"
+    done = _act_without_waiting(tmp_path, monkeypatch, capsys)
+    assert done == (0, [f"{failed} (the next try is in 5 seconds)", f"{failed} (the next try is in 15 seconds)"], [5, 15],
+                    {"tag": "v1.2.0", "version": "1.2.0", "sha": sha, "build_args": f"BASE_IMAGE=alpine:3.25{A}", "build": "true"})
+
+
+def test_a_release_lookup_that_does_not_answer_is_tried_again(tmp_path, monkeypatch, capsys):
+    sha = _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.2.0")
+    _gh(tmp_path, json.dumps({"tag_name": "v1.2.0"}))
+    answer, hung = subprocess.run, []
+
+    def hang_once(cmd, **options):
+        if cmd[0] != "gh" or hung:
+            return answer(cmd, **options)
+        hung.append(cmd)
+        raise subprocess.TimeoutExpired(cmd, options["timeout"])
+    monkeypatch.setattr(subprocess, "run", hang_once)
+    done = _act_without_waiting(tmp_path, monkeypatch, capsys)
+    assert done == (0, ["::notice::Command '('gh', 'api', 'repos/chodeus/example/releases/latest')' timed out after 120 seconds "
+                        "(the next try is in 5 seconds)"], [5],
+                    {"tag": "v1.2.0", "version": "1.2.0", "sha": sha, "build_args": f"BASE_IMAGE=alpine:3.25{A}", "build": "true"})
+
+
+@pytest.mark.parametrize("pushed,before,built,build", [
+    pytest.param({"BASE_IMAGE": "alpine:3.25" + B, "APP_VERSION": "2"}, None, "alpine:3.25" + B, "false", id="another line of the Dockerfile"),
+    pytest.param({"BASE_IMAGE": "alpine:4.0" + C}, None, "alpine:3.25" + B, "false", id="a base image on a line that waits"),
+    pytest.param({"BASE_IMAGE": "alpine:3.25" + C}, None, "alpine:3.25" + C, "true", id="a new digest"),
+    pytest.param({"BASE_IMAGE": "alpine:3.25" + B, "APP_VERSION": "2"}, "0" * 40, "alpine:3.25" + B, "true",
+                 id="another line, from a commit the checkout does not have"),
+])
+def test_a_push_is_built_unless_it_is_known_to_have_changed_no_base_image_the_build_takes(tmp_path, pushed, before, built, build):
+    origin = tmp_path / "origin"
+    sha = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
+    earlier = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + B})
+    _commit(origin, pushed)
+    run, outputs = _act(tmp_path, tag="v1.0.0", before=before or earlier)
+    nothing = "::notice::This push changed no base image that the build of v1.0.0 takes, so there is nothing to build."
+    assert (run.returncode, run.stdout.splitlines()) == (0, [nothing] if build == "false" else [])
+    assert outputs == {"tag": "v1.0.0", "version": "1.0.0", "sha": sha, "build_args": f"BASE_IMAGE={built}", "build": build}
 
 
 @pytest.mark.parametrize("given,error", [
@@ -180,8 +250,9 @@ def test_a_release_lookup_that_does_not_name_a_tag_stops_the_step(tmp_path, out,
     ({"tag": "v1.0.0^"}, "`v1.0.0^` is not a tag name."),
     ({"tag": "v1.0.0", "dockerfile": "deploy/Dockerfile"}, "The release ({sha}) has no deploy/Dockerfile."),
     ({"tag": "v1.0.0", "branch": "trunk"}, "This checkout has no branch `trunk` of origin: set the `branch` input."),
+    ({"tag": "v1.0.0", "before": "main"}, "`main` is not a commit id: `before` takes `github.event.before`."),
 ])
-def test_a_tag_a_dockerfile_or_a_branch_the_checkout_does_not_have_stops_the_step(tmp_path, given, error):
+def test_an_input_the_checkout_cannot_answer_stops_the_step(tmp_path, given, error):
     sha = _commit(tmp_path / "origin", {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
     run, outputs = _act(tmp_path, **given)
     assert (run.returncode, outputs) == (1, {})

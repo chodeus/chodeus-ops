@@ -7,12 +7,17 @@ import re
 import secrets
 import subprocess
 import sys
+import time
+from typing import Callable, TypeVar
 
 ARG_LINE = re.compile(r"\s*(?i:ARG)\s+([A-Z0-9_]+_IMAGE)=([^\s$\\]+)\s*$")
 FROM_LINE = re.compile(r"\s*FROM\s", re.I)
 TAG_VERSION = re.compile(r"v?(\d+)(?:\.(\d+))?[\d.]*(.*)$")
 # Images that wait for a release at a new minor version too.
 MINOR_HELD = ("python",)
+# Seconds before the second and the third try of a remote read.
+PAUSES = (5, 15)
+T = TypeVar("T")
 
 
 class Fail(Exception):
@@ -20,7 +25,10 @@ class Fail(Exception):
 
 
 def run(*cmd: str) -> subprocess.CompletedProcess[str]:
-    return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
+    try:
+        return subprocess.run(cmd, capture_output=True, text=True, check=False, timeout=120)
+    except subprocess.TimeoutExpired as hung:
+        raise Fail(str(hung)) from hung
 
 
 def git(*args: str) -> str:
@@ -35,6 +43,17 @@ def say(level: str, text: str) -> None:
     for raw, escaped in (("%", "%25"), ("\r", "%0D"), ("\n", "%0A")):
         text = text.replace(raw, escaped)
     print(f"::{level}::{text}")
+
+
+def patient(read: Callable[[], T]) -> T:
+    """The answer of a remote read. One that fails or does not answer runs again after each pause; the last failure stands."""
+    for pause in PAUSES:
+        try:
+            return read()
+        except Fail as stop:
+            say("notice", f"{stop} (the next try is in {pause} seconds)")
+            time.sleep(pause)
+    return read()
 
 
 def base_args(commit: str, dockerfile: str) -> dict[str, str]:
@@ -74,6 +93,18 @@ def resolve(release: str, head: str, dockerfile: str) -> dict[str, str]:
     return args
 
 
+def pushed_nothing(release: str, before: str, dockerfile: str, args: dict[str, str]) -> bool:
+    """Whether a push left the release's base images as `before`, the commit it started from, had them. No `before`: False."""
+    if not before:
+        return False
+    if not re.fullmatch(r"[0-9a-f]{40}", before):
+        raise Fail(f"`{before}` is not a commit id: `before` takes `github.event.before`.")
+    # A commit this checkout does not have (a new branch, a forced push) filters nothing.
+    if run("git", "cat-file", "-e", f"{before}^{{commit}}").returncode:
+        return False
+    return resolve(release, before, dockerfile) == args
+
+
 def newest_release(repo: str) -> str | None:
     """The tag of the latest release (never a draft or a pre-release), or None when the repository has none."""
     done = run("gh", "api", f"repos/{repo}/releases/latest")
@@ -100,9 +131,9 @@ def report(tag: str, branch: str, dockerfile: str, args: dict[str, str], ahead: 
 
 
 def plan() -> dict[str, str]:
-    """The step's outputs: the release to build and its base images, or `build` false when there is no release."""
-    tag = os.environ["TAG"] or newest_release(os.environ["GH_REPO"])
-    branch, dockerfile = os.environ["BRANCH"], os.environ["DOCKERFILE"]
+    """The step's outputs: the release and its base images, with `build` false when there is nothing to build."""
+    repo, branch, dockerfile, before = (os.environ[name] for name in ("GH_REPO", "BRANCH", "DOCKERFILE", "BEFORE"))
+    tag = os.environ["TAG"] or patient(lambda: newest_release(repo))
     if not tag:
         say("notice", "This repository has no release yet (drafts and pre-releases do not count), so there is nothing to build.")
         return {"tag": "", "version": "", "sha": "", "build_args": "", "build": "false"}
@@ -118,9 +149,13 @@ def plan() -> dict[str, str]:
     if not git("ls-tree", sha, "--", dockerfile):
         raise Fail(f"The release ({sha}) has no {dockerfile}.")
     args = resolve(sha, head, dockerfile)
-    report(tag, branch, dockerfile, args, base_args(head, dockerfile))
+    build = not pushed_nothing(sha, before, dockerfile, args)
+    if build:
+        report(tag, branch, dockerfile, args, base_args(head, dockerfile))
+    else:
+        say("notice", f"This push changed no base image that the build of {tag} takes, so there is nothing to build.")
     return {"tag": tag, "version": tag.removeprefix("v"), "sha": sha,
-            "build_args": "\n".join(f"{name}={value}" for name, value in sorted(args.items())), "build": "true"}
+            "build_args": "\n".join(f"{name}={value}" for name, value in sorted(args.items())), "build": str(build).lower()}
 
 
 def main() -> int:
@@ -128,7 +163,7 @@ def main() -> int:
         if git("rev-parse", "--is-shallow-repository") != "false":
             raise Fail("This checkout is shallow: give actions/checkout `fetch-depth: 0`.")
         outputs = plan()
-    except (Fail, subprocess.TimeoutExpired) as stop:
+    except Fail as stop:
         say("error", str(stop))
         return 1
     with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
