@@ -18,6 +18,7 @@ on:
       - '.github/workflows/notify-discord.yml'
       - '.github/workflows/smoke-reusables.yml'
       - '.github/workflows/docker-build.yml'
+      - '.github/actions/release-line/**'
       - 'scripts/tests/fixtures/healthcheck/**'
   # No paths filter: `smoke` must report on every pull request, or it cannot be a required check.
   pull_request:
@@ -119,6 +120,36 @@ jobs:
       smoke_healthcheck: true
       smoke_timeout: 60
 
+  # The action on a real runner with the real `gh`. This repository has no release, so the second call names a tag.
+  smoke-release-line:
+    name: release-line (no release, then a tag)
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - id: newest
+        uses: ./.github/actions/release-line
+      - run: git tag smoke-release
+      - id: tagged
+        uses: ./.github/actions/release-line
+        with:
+          tag: smoke-release
+          dockerfile: scripts/tests/fixtures/healthcheck/Dockerfile
+      # The default branch can hold a newer digest than this commit, so only the start of `build_args` is fixed.
+      - name: Both calls gave their outputs
+        env:
+          NEWEST: ${{ toJSON(steps.newest.outputs) }}
+          TAGGED: ${{ toJSON(steps.tagged.outputs) }}
+        run: |
+          set -euo pipefail
+          printf '%s\n' "$NEWEST" "$TAGGED"
+          jq -e '.build == "false" and (.tag // "") == ""' <<< "$NEWEST"
+          jq -e --arg sha "$(git rev-parse HEAD)" '.tag == "smoke-release" and .version == "smoke-release" and .sha == $sha
+            and .build == "true" and (.build_args | startswith("BUSYBOX_IMAGE=ghcr.io/containerd/busybox:"))' <<< "$TAGGED"
+
   # The one check to require on main. A new job above joins `needs`, or the gate never sees it (test_smoke_gate.py).
   smoke:
     name: smoke
@@ -131,6 +162,7 @@ jobs:
       - smoke-notify-discord-no-webhook
       - smoke-notify-discord
       - smoke-docker-build
+      - smoke-release-line
     permissions: {}
     runs-on: ubuntu-latest
     steps:
