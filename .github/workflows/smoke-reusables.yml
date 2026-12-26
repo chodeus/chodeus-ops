@@ -120,6 +120,24 @@ jobs:
       smoke_healthcheck: true
       smoke_timeout: 60
 
+  # A build with `ref`, here the run's own commit: `plan`, the checkout of a given commit and the leg's own id.
+  smoke-docker-build-ref:
+    name: docker-build (a given ref, no push)
+    # As the job above: GitHub checks the grant of the build job at startup.
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+    uses: ./.github/workflows/docker-build.yml
+    with:
+      image_name: smoke-fixture
+      dockerfile_path: scripts/tests/fixtures/healthcheck/Dockerfile
+      build_context: scripts/tests/fixtures/healthcheck
+      build_args: SMOKE_ARG=passed
+      platforms: linux/amd64
+      push: false
+      ref: ${{ github.sha }}
+
   # The action on a real runner with the real `gh`. This repository has no release, so the second call names a tag.
   smoke-release-line:
     name: release-line (no release, a tag, the guard)
@@ -171,6 +189,7 @@ jobs:
       - smoke-notify-discord-no-webhook
       - smoke-notify-discord
       - smoke-docker-build
+      - smoke-docker-build-ref
       - smoke-release-line
     permissions: {}
     runs-on: ubuntu-latest
