@@ -1,0 +1,45 @@
+name: Release line
+description: >-
+  Names the release that `latest` is built from, and the base images its build takes from the default branch
+  (or the one the `branch` input names). The job checks the repository out first, with `fetch-depth: 0`.
+
+inputs:
+  dockerfile:
+    description: 'The Dockerfile. Its `ARG <NAME>_IMAGE=<image>` lines before the first `FROM` name the base images; a value built from another ARG does not count.'
+    default: Dockerfile
+  tag:
+    description: 'The release tag to build. Empty: the latest release, as GitHub names it (never a draft or a pre-release).'
+    default: ''
+  branch:
+    description: 'The branch the base images follow. Empty: the default branch, as the event of the run names it.'
+    default: ''
+
+outputs:
+  tag:
+    description: 'The release tag. Empty when there is no release to build.'
+    value: ${{ steps.run.outputs.tag }}
+  version:
+    description: 'The tag without its leading `v`.'
+    value: ${{ steps.run.outputs.version }}
+  sha:
+    description: 'The commit of the tag.'
+    value: ${{ steps.run.outputs.sha }}
+  build_args:
+    description: 'One `<NAME>_IMAGE=<value>` line for each base image that the Dockerfile of the release names.'
+    value: ${{ steps.run.outputs.build_args }}
+  build:
+    description: '`true` when there is a release to build, else `false`.'
+    value: ${{ steps.run.outputs.build }}
+
+runs:
+  using: composite
+  steps:
+    - id: run
+      shell: bash
+      env:
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        TAG: ${{ inputs.tag }}
+        BRANCH: ${{ inputs.branch || github.event.repository.default_branch }}
+        GH_TOKEN: ${{ github.token }}
+        GH_REPO: ${{ github.repository }}
+      run: python3 "$GITHUB_ACTION_PATH/release_line.py"
