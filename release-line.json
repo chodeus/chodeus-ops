@@ -16,13 +16,13 @@
       "groupSlug": "app-deps"
     },
     {
-      "description": "A base image minor or patch leaves all non-major dependencies for a PR of its own and stays chore(deps), so it cuts no release. The default preset still holds a Python minor for a hand merge.",
+      "description": "A base image minor or patch leaves all non-major dependencies for a PR of its own and stays chore(deps), so it cuts no release. The default preset still holds a minor of the image named python for a hand merge.",
       "matchManagers": ["dockerfile"],
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": null
     },
     {
-      "description": "setup-node's and setup-python's versions follow their image out of that group: the same update of both shares one branch by its name.",
+      "description": "setup-node's and setup-python's versions follow their image out of that group. The same update of both shares one branch while the image is named node or python: the branch takes the dependency's name, so an image named with its registry gets a branch of its own.",
       "matchManagers": ["github-actions"],
       "matchDepNames": ["node", "python"],
       "matchUpdateTypes": ["minor", "patch"],
