@@ -91,7 +91,15 @@ def _stage(tmp_path, *fetch_options, action=ACTION_DIR, at="origin/main", **inpu
 
 
 def _written(out):
-    return {name: value for name, _, value in re.findall(r"^(\w+)<<(\w+)\n(.*?)\n\2$", out.read_text(), re.M | re.S)}
+    """A step's outputs as GitHub reads its file: `name=value` lines and `name<<delimiter` blocks."""
+    found, lines = {}, iter(out.read_text().splitlines())
+    for line in lines:
+        name, block, end = line.partition("<<")
+        if block and "=" not in name:
+            found[name] = "\n".join(iter(lambda: next(lines), end))
+        else:
+            name, _, found[name] = line.partition("=")
+    return found
 
 
 def _act(tmp_path, *fetch_options, **inputs):
