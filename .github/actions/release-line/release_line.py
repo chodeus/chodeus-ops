@@ -105,6 +105,17 @@ def pushed_nothing(release: str, before: str, dockerfile: str, args: dict[str, s
     return resolve(release, before, dockerfile) == args
 
 
+def followed(release: str, branch: str, dockerfile: str) -> tuple[str, dict[str, str]]:
+    """The commit origin's `branch` is at in this checkout, and the base images that branch gives the release now."""
+    tip = run("git", "show-ref", "--verify", "-s", f"refs/remotes/origin/{branch}")
+    if tip.returncode:
+        raise Fail(f"This checkout has no branch `{branch}` of origin: set the `branch` input.")
+    if not git("ls-tree", release, "--", dockerfile):
+        raise Fail(f"The release ({release}) has no {dockerfile}.")
+    head = tip.stdout.strip()
+    return head, resolve(release, head, dockerfile)
+
+
 def newest_release(repo: str) -> str | None:
     """The tag of the latest release (never a draft or a pre-release), or None when the repository has none."""
     done = run("gh", "api", f"repos/{repo}/releases/latest")
@@ -142,13 +153,8 @@ def plan() -> dict[str, str]:
     found = run("git", "rev-parse", "--verify", "--quiet", f"refs/tags/{tag}^{{commit}}")
     if found.returncode:
         raise Fail(f"This checkout has no tag `{tag}`.")
-    tip = run("git", "show-ref", "--verify", "-s", f"refs/remotes/origin/{branch}")
-    if tip.returncode:
-        raise Fail(f"This checkout has no branch `{branch}` of origin: set the `branch` input.")
-    sha, head = found.stdout.strip(), tip.stdout.strip()
-    if not git("ls-tree", sha, "--", dockerfile):
-        raise Fail(f"The release ({sha}) has no {dockerfile}.")
-    args = resolve(sha, head, dockerfile)
+    sha = found.stdout.strip()
+    head, args = followed(sha, branch, dockerfile)
     report(tag, branch, dockerfile, args, base_args(head, dockerfile))
     build = not pushed_nothing(sha, before, dockerfile, args)
     if not build:
@@ -157,11 +163,12 @@ def plan() -> dict[str, str]:
             "build_args": "\n".join(f"{name}={value}" for name, value in sorted(args.items())), "build": str(build).lower()}
 
 
-def main() -> int:
+def main(step: Callable[[], dict[str, str]] = plan) -> int:
+    """Run a step on a full checkout: write its outputs, or report its stop as the error."""
     try:
         if git("rev-parse", "--is-shallow-repository") != "false":
             raise Fail("This checkout is shallow: give actions/checkout `fetch-depth: 0`.")
-        outputs = plan()
+        outputs = step()
     except Fail as stop:
         say("error", str(stop))
         return 1

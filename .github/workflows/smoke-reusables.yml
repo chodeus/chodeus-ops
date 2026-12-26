@@ -122,7 +122,7 @@ jobs:
 
   # The action on a real runner with the real `gh`. This repository has no release, so the second call names a tag.
   smoke-release-line:
-    name: release-line (no release, then a tag)
+    name: release-line (no release, a tag, the guard)
     permissions:
       contents: read
     runs-on: ubuntu-latest
@@ -138,17 +138,26 @@ jobs:
         with:
           tag: smoke-release
           dockerfile: scripts/tests/fixtures/healthcheck/Dockerfile
+      # The guard reads `<image>:latest`. This image has version tags only, so the registry's real answer is "not found".
+      - id: guard
+        uses: ./.github/actions/release-line/guard
+        with:
+          image: ghcr.io/containerd/volume-copy-up
+          build_args: ${{ steps.tagged.outputs.build_args }}
+          dockerfile: scripts/tests/fixtures/healthcheck/Dockerfile
       # The default branch can hold a newer digest than this commit, so only the start of `build_args` is fixed.
-      - name: Both calls gave their outputs
+      - name: Every call gave its outputs
         env:
           NEWEST: ${{ toJSON(steps.newest.outputs) }}
           TAGGED: ${{ toJSON(steps.tagged.outputs) }}
+          GUARD: ${{ toJSON(steps.guard.outputs) }}
         run: |
           set -euo pipefail
-          printf '%s\n' "$NEWEST" "$TAGGED"
+          printf '%s\n' "$NEWEST" "$TAGGED" "$GUARD"
           jq -e '.build == "false" and (.tag // "") == ""' <<< "$NEWEST"
           jq -e --arg sha "$(git rev-parse HEAD)" '.tag == "smoke-release" and .version == "smoke-release" and .sha == $sha
             and .build == "true" and (.build_args | startswith("BUSYBOX_IMAGE=ghcr.io/containerd/busybox:"))' <<< "$TAGGED"
+          jq -e '.latest == "true"' <<< "$GUARD"
 
   # The one check to require on main. A new job above joins `needs`, or the gate never sees it (test_smoke_gate.py).
   smoke:
