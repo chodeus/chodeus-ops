@@ -225,8 +225,10 @@ def test_the_find_step_reads_the_pull_request_from_the_run_name_the_build_caller
 def test_ci_runs_these_tests_when_a_file_they_read_changes():
     on = yaml.safe_load((ROOT / ".github/workflows/scripts-tests.yml").read_text())[True]
     for event in ("push", "pull_request"):
+        # An event with no paths filter runs the tests on every change.
+        paths = (on[event] or {}).get("paths", ["**"])
         for path in (WORKFLOW, TEMPLATE, BUILD_WORKFLOW, BUILD_TEMPLATE, ROOT / ".github/workflows/scripts-tests.yml"):
-            assert any(fnmatch(str(path.relative_to(ROOT)), p) for p in on[event]["paths"]), (event, path.name)
+            assert any(fnmatch(str(path.relative_to(ROOT)), p) for p in paths), (event, path.name)
 
 
 def test_the_press_run_is_published_and_takes_the_label_off(gh):
