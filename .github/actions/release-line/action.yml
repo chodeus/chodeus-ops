@@ -21,7 +21,7 @@ inputs:
 
 outputs:
   tag:
-    description: 'The release tag. Empty when the repository has no release.'
+    description: 'The release tag. Empty when no `tag` was given and the repository has no release.'
     value: ${{ steps.run.outputs.tag }}
   version:
     description: 'The tag without its leading `v`.'
@@ -33,7 +33,7 @@ outputs:
     description: 'One `<NAME>_IMAGE=<value>` line for each base image that the Dockerfile of the release names.'
     value: ${{ steps.run.outputs.build_args }}
   build:
-    description: '`false` when the repository has no release, or no `tag` was given and `before` had the release already and the push changed no base image the build takes. Else `true`.'
+    description: '`false` when no `tag` was given and either the repository has no release, or `before` had the release already and the push changed no base image the build takes. Else `true`.'
     value: ${{ steps.run.outputs.build }}
 
 runs:

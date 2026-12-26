@@ -26,7 +26,8 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 OF_RUN = ["type=ref,event=branch", "type=ref,event=pr", "type=semver,pattern={{version}}", "type=semver,pattern={{major}}.{{minor}}"]
 SHA_TAG, LATEST, ON_DEFAULT = "type=sha,prefix=sha-,format=short", "type=raw,value=latest", "type=raw,value=latest,enable={{is_default_branch}}"
 RELEASED = ["type=semver,pattern={{version}},value=1.2.3", "type=semver,pattern={{major}}.{{minor}},value=1.2.3"]
-# A git whose first `git.drops` calls of ls-remote fail as a dropped connection does; a sleep and a timeout that only write their seconds down.
+# A git whose first `git.drops` calls of ls-remote fail as a dropped connection does. The sleep only writes its seconds down;
+# the timeout writes its limit down and runs the command with no limit.
 FLAKY_GIT = """#!/usr/bin/env bash
 if [ "$1" = ls-remote ]; then
   echo call >> "$TOOLS/git.calls"
@@ -174,12 +175,12 @@ def test_a_build_that_the_real_guard_refuses_and_that_has_no_version_is_left_wit
     assert got == (0, said, [], {"built": release, "tagged": "false"})
 
 
-@pytest.mark.parametrize("tag,later", [("v1.2.4", "1.2.4"), ("1.2.10", "1.2.10"), ("v1.2.3", ""), ("v1.2.2", ""), ("v1.3.0", ""), ("v11.2.4", ""),
-                                       ("v1.2.4-rc.1", ""), ("v1.2.x", ""), ("v1x2.4", "")])
+@pytest.mark.parametrize("tag,later", [("v1.2.4", "1.2.4"), ("1.2.10", "1.2.10"), ("v1.2.4+7", "1.2.4"), ("v1.2.3", ""), ("v1.2.2", ""), ("v1.3.0", ""),
+                                       ("v11.2.4", ""), ("v1.2.4-rc.1", ""), ("v1.2.x", ""), ("v1x2.4", "")])
 def test_the_minor_tag_of_a_release_follows_the_highest_patch_of_its_minor(clone, tag, later):
     work, release, run, head = clone
     _git(work.parent / "origin", "tag", tag, head)
-    said = later and f"::notice::{later} is out, so this build of 1.2.3 leaves the tag 1.2-full where it is."
+    said = later and f"::notice::The repository has a tag for {later}, so this build of 1.2.3 leaves the tag 1.2-full where it is."
     got = _decide(work, release, {"SHA": run}, ref=release, latest="false", release_version="1.2.3", tag_suffix="-full")
     assert got == (0, said, RELEASED[:1] if later else RELEASED, {"built": release, "tagged": "true"})
 
@@ -187,9 +188,24 @@ def test_the_minor_tag_of_a_release_follows_the_highest_patch_of_its_minor(clone
 def test_a_pushed_tag_that_a_later_patch_has_passed_leaves_the_minor_tag(clone):
     work, _, tagged, head = clone
     _git(work.parent / "origin", "tag", "v1.2.4", head)
-    said = "::notice::1.2.4 is out, so this build of 1.2.3 leaves the tag 1.2 where it is."
+    said = "::notice::The repository has a tag for 1.2.4, so this build of 1.2.3 leaves the tag 1.2 where it is."
     got = _decide(work, tagged, {"REF": "refs/tags/v1.2.3", "SHA": tagged})
     assert got == (0, said, [*OF_RUN[:3], SHA_TAG, ON_DEFAULT], {"built": tagged, "tagged": "true"})
+
+
+def test_a_release_with_build_metadata_is_placed_by_its_patch(clone):
+    work, release, run, head = clone
+    _git(work.parent / "origin", "tag", "v1.2.4", head)
+    said = "::notice::The repository has a tag for 1.2.4, so this build of 1.2.3+5 leaves the tag 1.2 where it is."
+    got = _decide(work, release, {"SHA": run}, ref=release, latest="false", release_version="1.2.3+5")
+    assert got == (0, said, [RELEASED[0].replace("1.2.3", "1.2.3+5")], {"built": release, "tagged": "true"})
+
+
+def test_a_build_with_ref_in_a_run_on_a_tag_is_checked_against_no_tag(clone):
+    work, release, run, head = clone
+    _git(work.parent / "origin", "tag", "v1.2.4", head)
+    got = _decide(work, release, {"REF": "refs/tags/v1.2.3", "SHA": run}, ref=release, latest="true")
+    assert got == (0, "", [LATEST], {"built": release, "tagged": "true"})
 
 
 @pytest.fixture

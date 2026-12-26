@@ -15,8 +15,8 @@ on:
         description: 'The tag of the newest release, such as v1.2.3, to build it with its version tags: for when its own build failed. Empty: the newest release, as latest alone.'
         type: string
         default: ''
-  # The release workflow calls this with the tag it cut, from a job that grants what `build` below asks for. With
-  # `automerge: true` it also dispatches the branch's build: a release PR that the job token merged starts no push run.
+  # The release workflow calls this with the tag it cut. caller-release-please.yml has that job, and the one that
+  # starts the branch's build after a release, as comments: uncomment them.
   workflow_call:
     inputs:
       tag:

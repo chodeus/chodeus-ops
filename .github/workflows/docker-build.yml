@@ -419,16 +419,16 @@ jobs:
           # X.Y follows the highest patch of its minor: this fails, and says so, when origin has a tag for a later patch than version $1.
           newest() {
             local version="${1#v}" line patch tags name found
-            [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 0
+            [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(\+.*)?$ ]] || return 0
             line="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"; patch="${BASH_REMATCH[3]}"
             if ! tags=$(asked --tags --refs origin "v${line}.*" "${line}.*"); then
               echo "::error::Could not read the tags of origin, so nothing is published."
               exit 1
             fi
             while read -r _ name; do
-              name="${name#refs/tags/}"; name="${name#v}"; found="${name#"${line}".}"
+              name="${name#refs/tags/}"; name="${name#v}"; name="${name%%+*}"; found="${name#"${line}".}"
               if [ "$found" != "$name" ] && [[ "$found" =~ ^[0-9]+$ ]] && [ "$found" -gt "$patch" ]; then
-                echo "::notice::${name} is out, so this build of ${version} leaves the tag ${line}${TAG_SUFFIX} where it is."
+                echo "::notice::The repository has a tag for ${name}, so this build of ${version} leaves the tag ${line}${TAG_SUFFIX} where it is."
                 return 1
               fi
             done <<< "$tags"
