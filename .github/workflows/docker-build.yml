@@ -63,6 +63,16 @@ on:
         required: false
         type: string
         default: ''
+      ref:
+        description: 'Commit, tag or branch to build in place of the commit of the run: the release that latest holds. The build gets latest (see that input) and the release_version tags, and no tag from the run (its branch, pr-N, pushed version tag, sha-). The build of the branch then needs latest false.'
+        required: false
+        type: string
+        default: ''
+      latest:
+        description: "'auto', 'true' or 'false', quoted. auto: the head of the default branch takes latest; with ref, the build that the release-line guard allows (not back to an earlier commit, not with base images the default branch has changed since). true or false: as given, except that a build of a branch that has moved on never takes latest."
+        required: false
+        type: string
+        default: 'auto'
       smoke_healthcheck:
         description: 'Start each scanned image and wait for its own HEALTHCHECK to report healthy before anything is pushed. The image must define one; an image without a HEALTHCHECK fails the leg rather than passing by default.'
         required: false
@@ -108,13 +118,25 @@ jobs:
           TAG_SUFFIX: ${{ inputs.tag_suffix }}
           PLATFORMS: ${{ inputs.platforms }}
           TARGET: ${{ inputs.target }}
+          BUILT_REF: ${{ inputs.ref }}
+          LATEST: ${{ inputs.latest }}
         run: |
           set -euo pipefail
+          case "$LATEST" in
+            auto|true|false) ;;
+            *) echo "::error::latest must be 'auto', 'true' or 'false', got '${LATEST}'."; exit 1 ;;
+          esac
+          # The guard that decides 'auto' for a ref reads the tag `latest`, never `latest<suffix>`.
+          if [ -n "$BUILT_REF" ] && [ -n "$TAG_SUFFIX" ] && [ "$LATEST" = auto ]; then
+            echo "::error::With ref and tag_suffix, latest must be 'true' or 'false': 'auto' cannot check a tag that has a suffix."
+            exit 1
+          fi
           name="${IMAGE_NAME_INPUT:-${GITHUB_REPOSITORY##*/}}"
           # Siblings in one run share cache and SARIF namespaces, so the id must differ
           # wherever the output does; the hash separates what the prefix runs together.
           sum=$(printf '%s\0%s\0%s' "$name" "$TAG_SUFFIX" "$TARGET" | sha256sum)
-          key="${name}${TAG_SUFFIX}-${TARGET:-final}-${sum:0:8}"
+          # A build with `ref` keeps its cache and its scan results apart from the builds of the branch.
+          key="${name}${TAG_SUFFIX}-${TARGET:-final}-${sum:0:8}${BUILT_REF:+-ref}"
           # Slurped, and split on newlines too: build-push-action accepts either.
           # A platform with a hosted runner of its own arch builds there; anything
           # else builds under QEMU on the default runner.
@@ -160,6 +182,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
 
       - name: Set up QEMU
         if: ${{ matrix.qemu }}
@@ -291,10 +315,10 @@ jobs:
     # Only exists when actually publishing, so a verification run never holds a
     # token with packages: write. Every platform is already built in scan.
     if: ${{ inputs.push }}
-    # One publish per image and ref at a time, whichever workflow calls this. queue: max keeps every
-    # waiting run, where the default replaces a pending one and would drop a release build.
+    # One publish at a time per image and ref of the run, whichever workflow calls this; the builds with the `ref` input share one
+    # group per image. queue: max keeps every waiting run, where the default replaces a pending one and would drop a release build.
     concurrency:
-      group: docker-publish-${{ needs.plan.outputs.image }}${{ inputs.tag_suffix }}-${{ github.ref }}
+      group: docker-publish-${{ needs.plan.outputs.image }}${{ inputs.tag_suffix }}-${{ inputs.ref != '' && 'ref' || github.ref }}
       queue: max
     # contents: checkout. packages: the GHCR login and push.
     permissions:
@@ -307,12 +331,10 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          ref: ${{ inputs.ref }}
+          # The guard compares commits and reads origin's default branch. `&& 0` would be read as false.
+          fetch-depth: ${{ inputs.ref == '' && 1 || 0 }}
 
       - name: Login to GHCR
         uses: docker/login-action@8aa5831fb8d48d8f76594c7ddde61ae58019f550 # v4.8.0
@@ -321,49 +343,93 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Inside the publish queue: a newer commit's build has already published or waits for this one.
-      # Once the branch has moved past this commit, its branch tag and latest are the newer build's.
-      - name: Check the branch head
-        id: head
+      # Before anything is built, and inside the publish queue that the builds with `ref` share:
+      # none of them moves latest between this answer and this build's push.
+      - name: Ask the guard whether this build may move latest
+        id: guard
+        if: ${{ inputs.ref != '' && inputs.latest == 'auto' }}
+        uses: chodeus/chodeus-ops/.github/actions/release-line/guard@02de5c612be7c15d24907114b1696b1c3c554a84 # main
+        with:
+          image: ${{ needs.plan.outputs.image }}
+          build_args: ${{ inputs.build_args }}
+          dockerfile: ${{ inputs.dockerfile_path }}
+
+      - name: Say what a failed guard means
+        if: ${{ failure() && steps.guard.outcome == 'failure' }}
+        run: echo "::error::The guard gave no answer, so nothing was published. A caller that must publish this build as latest without the guard gives latest 'true'."
+
+      # For a build of the run's own commit, inside the publish queue: a newer commit's build has already published
+      # or waits for this one, so once the branch has moved past this commit its branch tag and latest are that build's.
+      - name: Decide the tags
+        id: decide
         env:
           REF: ${{ github.ref }}
           SHA: ${{ github.sha }}
+          BUILT_REF: ${{ inputs.ref }}
+          LATEST: ${{ inputs.latest }}
+          GUARD: ${{ steps.guard.outputs.latest }}
         run: |
           set -euo pipefail
-          latest='{{is_default_branch}}'; branch=true
-          if [[ "$REF" == refs/heads/* ]]; then
+          # ref_tags: the tags that the ref of the run gives (its branch, pr-N, a pushed version tag).
+          ref_tags=true
+          case "${LATEST}:${BUILT_REF:+ref}" in
+            auto:ref) latest="$GUARD" ;;
+            auto:) latest='{{is_default_branch}}' ;;
+            *) latest="$LATEST" ;;
+          esac
+          if [ -n "$BUILT_REF" ]; then
+            ref_tags=false
+          elif [[ "$REF" == refs/heads/* ]]; then
             if ! head=$(git ls-remote --exit-code origin "$REF" | cut -f1); then
               echo "::error::Could not read ${REF#refs/heads/} from origin, so nothing is published."
               exit 1
             fi
             if [ "$head" != "$SHA" ]; then
-              latest=false; branch=false
+              latest=false; ref_tags=false
               echo "::warning::${REF#refs/heads/} has moved on to ${head:0:7}, so this build of ${SHA:0:7} skips its branch tag and latest."
             fi
           fi
-          echo "latest=$latest" >> "$GITHUB_OUTPUT"
-          echo "branch=$branch" >> "$GITHUB_OUTPUT"
+          built=$(git rev-parse HEAD)
+          {
+            echo "latest=$latest"
+            echo "ref_tags=$ref_tags"
+            echo "built=$built"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up QEMU
+        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
+
+      - name: Set up Buildx
+        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
 
       - name: Compute tags
         id: meta
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ needs.plan.outputs.image }}
-          # latest=false leaves latest to the default-branch rule below; the action's
+          # latest=false leaves latest to its rule below; the action's
           # default also adds it for any semver tag, including one on an older commit.
           flavor: ${{ inputs.tag_suffix != '' && format('latest=false,suffix={0},onlatest=true', inputs.tag_suffix) || 'latest=false' }}
+          # The commit that was built: with ref it is not the commit of the run, which the action would name.
+          labels: org.opencontainers.image.revision=${{ steps.decide.outputs.built }}
           tags: |
-            type=ref,event=branch,enable=${{ steps.head.outputs.branch }}
-            type=ref,event=pr
-            type=semver,pattern={{version}}
-            type=semver,pattern={{major}}.{{minor}}
-            type=sha,prefix=sha-,format=short
-            type=raw,value=latest,enable=${{ steps.head.outputs.latest }}
+            type=ref,event=branch,enable=${{ steps.decide.outputs.ref_tags }}
+            type=ref,event=pr,enable=${{ steps.decide.outputs.ref_tags }}
+            type=semver,pattern={{version}},enable=${{ steps.decide.outputs.ref_tags }}
+            type=semver,pattern={{major}}.{{minor}},enable=${{ steps.decide.outputs.ref_tags }}
+            type=sha,prefix=sha-,format=short,enable=${{ inputs.ref == '' }}
+            type=raw,value=latest,enable=${{ steps.decide.outputs.latest }}
             type=semver,pattern={{version}},value=${{ inputs.release_version }},enable=${{ inputs.release_version != '' }}
             type=semver,pattern={{major}}.{{minor}},value=${{ inputs.release_version }},enable=${{ inputs.release_version != '' }}
 
+      # With `ref`: a build that gets neither latest nor a release_version has no tag.
+      - name: Say that nothing is published
+        if: ${{ steps.meta.outputs.tags == '' }}
+        run: echo "::notice::No tag is left for this build, so nothing is pushed."
+
       - name: Build & push
         id: build
+        if: ${{ steps.meta.outputs.tags != '' }}
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.build_context }}
