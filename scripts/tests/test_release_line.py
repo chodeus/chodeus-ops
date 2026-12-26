@@ -92,11 +92,14 @@ def _stage(tmp_path, *fetch_options, action=ACTION_DIR, at="origin/main", **inpu
 
 def _written(out):
     """A step's outputs as GitHub reads its file: `name=value` lines and `name<<delimiter` blocks."""
-    found, lines = {}, iter(out.read_text().splitlines())
-    for line in lines:
+    found, lines = {}, out.read_text().splitlines()
+    while lines:
+        line = lines.pop(0)
         name, block, end = line.partition("<<")
         if block and "=" not in name:
-            found[name] = "\n".join(iter(lambda: next(lines), end))
+            # GitHub fails a step whose block is never closed; `index` raises for one.
+            close = lines.index(end)
+            found[name], lines = "\n".join(lines[:close]), lines[close + 1:]
         else:
             name, _, found[name] = line.partition("=")
     return found
@@ -314,3 +317,9 @@ def test_the_action_declares_the_outputs_the_step_writes(tmp_path):
     _, outputs = _act(tmp_path, tag="v1.0.0")
     assert {name: spec["value"] for name, spec in ACTION["outputs"].items()} == {
         name: f"${{{{ steps.{STEP['id']}.outputs.{name} }}}}" for name in outputs}
+
+
+def test_an_output_block_that_was_never_closed_is_not_read_as_an_output(tmp_path):
+    (tmp_path / "out").write_text("first=1\nrules<<EOF\ntype=sha\n")
+    with pytest.raises(ValueError, match="'EOF' is not in list"):
+        _written(tmp_path / "out")
