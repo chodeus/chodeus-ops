@@ -19,14 +19,8 @@ on:
       - '.github/workflows/smoke-reusables.yml'
       - '.github/workflows/docker-build.yml'
       - 'scripts/tests/fixtures/healthcheck/**'
+  # No paths filter: `smoke` must report on every pull request, or it cannot be a required check.
   pull_request:
-    paths:
-      - '.github/workflows/image-refresh.yml'
-      - '.github/workflows/stale-issues.yml'
-      - '.github/workflows/notify-discord.yml'
-      - '.github/workflows/smoke-reusables.yml'
-      - '.github/workflows/docker-build.yml'
-      - 'scripts/tests/fixtures/healthcheck/**'
   workflow_dispatch:
 
 permissions:
@@ -47,8 +41,8 @@ jobs:
       actions: write
     uses: ./.github/workflows/image-refresh.yml
     with:
-      # Docker's AWS copy: Docker Hub locks out GitHub's shared runners at times
-      image: public.ecr.aws/docker/library/alpine:3.20.0
+      # From GHCR, pinned: Docker Hub and Amazon's copy of it both refuse GitHub's shared runners at times
+      image: ghcr.io/containerd/alpine:3.14.0@sha256:adab3844f497ab9171f070d4cae4114b5aec565ac772e2f2579405b78be67c96
       workflow: smoke-reusables.yml
       dispatch: false
       notify_dry_run: true
@@ -118,9 +112,36 @@ jobs:
       image_name: smoke-fixture
       dockerfile_path: scripts/tests/fixtures/healthcheck/Dockerfile
       build_context: scripts/tests/fixtures/healthcheck
-      # The fixture's ARG: a cached apk upgrade goes stale and fails the Trivy gate
-      build_args: CACHE_BUST=${{ github.run_id }}-${{ github.run_attempt }}
+      # The fixture's ARG: its build fails unless this value reaches it
+      build_args: SMOKE_ARG=passed
       platforms: linux/amd64,linux/arm64
       push: false
       smoke_healthcheck: true
       smoke_timeout: 60
+
+  # The one check to require on main. A new job above joins `needs`, or the gate never sees it (test_smoke_gate.py).
+  smoke:
+    name: smoke
+    # always(): GitHub counts a job that was skipped because an earlier one failed as passed.
+    if: ${{ always() }}
+    needs:
+      - smoke-image-refresh
+      - smoke-image-refresh-assert
+      - smoke-stale
+      - smoke-notify-discord-no-webhook
+      - smoke-notify-discord
+      - smoke-docker-build
+    permissions: {}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Every smoke job succeeded
+        env:
+          NEEDS: ${{ toJSON(needs) }}
+        run: |
+          set -euo pipefail
+          bad=$(jq -r '[to_entries[] | select(.value.result != "success") | "\(.key)=\(.value.result)"] | join(", ")' <<< "$NEEDS")
+          if [ -n "$bad" ]; then
+            echo "::error::smoke jobs that did not succeed: ${bad}"
+            exit 1
+          fi
+          echo "all $(jq length <<< "$NEEDS") smoke jobs succeeded"

@@ -1,8 +1,8 @@
-# smoke-reusables fixture: the smallest image whose HEALTHCHECK turns healthy.
-# Unpinned on purpose (Renovate ignores tests/); the upgrade keeps the Trivy gate green.
-FROM public.ecr.aws/docker/library/alpine:3.24
-# smoke-reusables passes a new value each run, so the upgrade never comes from the build cache
-ARG CACHE_BUST
-RUN apk upgrade --no-cache
+# smoke-reusables fixture: the smallest image whose HEALTHCHECK turns healthy. From GHCR like the smoke's alpine.
+# No package database on purpose: a distro image can fail the Trivy gate while one architecture's mirror is behind on a fix.
+FROM ghcr.io/containerd/busybox:1.36@sha256:7b3ccabffc97de872a30dfd234fd972a66d247c8cfc69b0550f276481852627c
+# smoke-reusables passes it: the build fails once docker-build stops handing build_args to the build.
+ARG SMOKE_ARG
+RUN test "$SMOKE_ARG" = passed
 HEALTHCHECK --interval=3s --timeout=2s --start-period=1s --retries=2 CMD ["/bin/true"]
 CMD ["sleep", "300"]
