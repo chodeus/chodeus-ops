@@ -97,7 +97,8 @@ def _written(out):
         line = lines.pop(0)
         name, block, end = line.partition("<<")
         if block and "=" not in name:
-            # GitHub fails a step whose block is never closed; `index` raises for one.
+            # GitHub fails a step whose block is never closed.
+            assert end in lines, f"{name}: no line closes the block with {end}"
             close = lines.index(end)
             found[name], lines = "\n".join(lines[:close]), lines[close + 1:]
         else:
@@ -321,5 +322,5 @@ def test_the_action_declares_the_outputs_the_step_writes(tmp_path):
 
 def test_an_output_block_that_was_never_closed_is_not_read_as_an_output(tmp_path):
     (tmp_path / "out").write_text("first=1\nrules<<EOF\ntype=sha\n")
-    with pytest.raises(ValueError, match="'EOF' is not in list"):
+    with pytest.raises(AssertionError, match="rules: no line closes the block with EOF"):
         _written(tmp_path / "out")
