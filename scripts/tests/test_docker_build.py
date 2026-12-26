@@ -3,6 +3,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import subprocess
 from pathlib import Path
 
@@ -25,6 +26,19 @@ COMMIT = "0123456789abcdef0123456789abcdef01234567"
 OF_RUN = ["type=ref,event=branch", "type=ref,event=pr", "type=semver,pattern={{version}}", "type=semver,pattern={{major}}.{{minor}}"]
 SHA_TAG, LATEST, ON_DEFAULT = "type=sha,prefix=sha-,format=short", "type=raw,value=latest", "type=raw,value=latest,enable={{is_default_branch}}"
 RELEASED = ["type=semver,pattern={{version}},value=1.2.3", "type=semver,pattern={{major}}.{{minor}},value=1.2.3"]
+# A git whose first `git.drops` calls of ls-remote fail as a dropped connection does; a sleep and a timeout that only write their seconds down.
+FLAKY_GIT = """#!/usr/bin/env bash
+if [ "$1" = ls-remote ]; then
+  echo call >> "$TOOLS/git.calls"
+  if [ "$(wc -l < "$TOOLS/git.calls")" -le "$(cat "$TOOLS/git.drops")" ]; then
+    echo "fatal: unable to access origin" >&2
+    exit 128
+  fi
+fi
+exec "$REAL_GIT" "$@"
+"""
+NO_SLEEP = '#!/usr/bin/env bash\necho "$1" >> "$TOOLS/sleeps"\n'
+NO_LIMIT = '#!/usr/bin/env bash\necho "$1" >> "$TOOLS/limits"\nshift\nexec "$@"\n'
 
 
 def _step(step, cwd, context=None, **inputs):
@@ -158,6 +172,81 @@ def test_a_build_that_the_real_guard_refuses_and_that_has_no_version_is_left_wit
     said = "::notice::This build may not move latest and has no release_version, so no tag is left and nothing is pushed."
     got = _decide(tmp_path / "work", release, {"SHA": later, "GUARD": answer[read]}, ref=release)
     assert got == (0, said, [], {"built": release, "tagged": "false"})
+
+
+@pytest.mark.parametrize("tag,later", [("v1.2.4", "1.2.4"), ("1.2.10", "1.2.10"), ("v1.2.3", ""), ("v1.2.2", ""), ("v1.3.0", ""), ("v11.2.4", ""),
+                                       ("v1.2.4-rc.1", ""), ("v1.2.x", ""), ("v1x2.4", "")])
+def test_the_minor_tag_of_a_release_follows_the_highest_patch_of_its_minor(clone, tag, later):
+    work, release, run, head = clone
+    _git(work.parent / "origin", "tag", tag, head)
+    said = later and f"::notice::{later} is out, so this build of 1.2.3 leaves the tag 1.2-full where it is."
+    got = _decide(work, release, {"SHA": run}, ref=release, latest="false", release_version="1.2.3", tag_suffix="-full")
+    assert got == (0, said, RELEASED[:1] if later else RELEASED, {"built": release, "tagged": "true"})
+
+
+def test_a_pushed_tag_that_a_later_patch_has_passed_leaves_the_minor_tag(clone):
+    work, _, tagged, head = clone
+    _git(work.parent / "origin", "tag", "v1.2.4", head)
+    said = "::notice::1.2.4 is out, so this build of 1.2.3 leaves the tag 1.2 where it is."
+    got = _decide(work, tagged, {"REF": "refs/tags/v1.2.3", "SHA": tagged})
+    assert got == (0, said, [*OF_RUN[:3], SHA_TAG, ON_DEFAULT], {"built": tagged, "tagged": "true"})
+
+
+@pytest.fixture
+def flaky(tmp_path, monkeypatch):
+    """Puts the flaky git, the sleep that does not wait and the timeout that sets no limit in front of the real ones; returns the folder of their files."""
+    tools = tmp_path / "tools"
+    tools.mkdir()
+    for name, text in (("git", FLAKY_GIT), ("sleep", NO_SLEEP), ("timeout", NO_LIMIT)):
+        (tools / name).write_text(text)
+        (tools / name).chmod(0o755)
+    monkeypatch.setenv("REAL_GIT", shutil.which("git"))
+    monkeypatch.setenv("TOOLS", str(tools))
+    monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
+    return tools
+
+
+def _asked(flaky, drops):
+    """Set how many calls drop, and start the counts again."""
+    (flaky / "git.drops").write_text(str(drops))
+    for name in ("git.calls", "sleeps", "limits"):
+        (flaky / name).write_text("")
+
+
+@pytest.mark.parametrize("drops,code,sleeps", [(0, 0, []), (2, 0, ["5", "5"]), (3, 1, ["5", "5"])])
+def test_the_branch_head_is_asked_for_three_times_before_the_build_stops(clone, flaky, drops, code, sleeps):
+    work, _, _, head = clone
+    _git(work, "checkout", "-q", head)
+    _asked(flaky, drops)
+    got, said, _ = _step(DECIDE, work, {"REF": "refs/heads/main", "SHA": head})
+    assert (got, said) == (code, "::error::Could not read main from origin, so nothing is published." if code else "")
+    assert ((flaky / "sleeps").read_text().split(), (flaky / "limits").read_text().split()) == (sleeps, ["30"] * min(drops + 1, 3))
+
+
+def test_a_branch_that_origin_does_not_have_is_asked_for_once(clone, flaky):
+    work, _, _, head = clone
+    _git(work, "checkout", "-q", head)
+    _asked(flaky, 0)
+    assert _step(DECIDE, work, {"REF": "refs/heads/gone", "SHA": head})[0] == 1
+    assert ((flaky / "git.calls").read_text().split(), (flaky / "sleeps").read_text()) == (["call"], "")
+
+
+@pytest.mark.parametrize("drops,code,sleeps", [(2, 0, ["5", "5"]), (3, 1, ["5", "5"])])
+def test_the_tags_are_asked_for_three_times_before_the_build_stops(clone, flaky, drops, code, sleeps):
+    work, release, run, _ = clone
+    _git(work, "checkout", "-q", release)
+    _asked(flaky, drops)
+    got, said, out = _step(DECIDE, work, {"SHA": run}, ref=release, latest="false", release_version="1.2.3")
+    assert (got, said) == (code, "::error::Could not read the tags of origin, so nothing is published." if code else "")
+    assert (out.get("tagged"), (flaky / "sleeps").read_text().split()) == (None if code else "true", sleeps)
+
+
+def test_a_version_that_is_no_plain_release_is_checked_against_no_tag(clone, flaky):
+    work, release, run, _ = clone
+    _asked(flaky, 9)
+    got = _decide(work, release, {"SHA": run}, ref=release, latest="false", release_version="1.2.3-rc.1")
+    rules = [rule.replace("1.2.3", "1.2.3-rc.1") for rule in RELEASED]
+    assert (got, (flaky / "git.calls").read_text()) == ((0, "", rules, {"built": release, "tagged": "true"}), "")
 
 
 def test_every_checkout_takes_the_given_ref():

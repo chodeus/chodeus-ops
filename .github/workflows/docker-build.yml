@@ -59,7 +59,7 @@ on:
         type: string
         default: ''
       release_version:
-        description: 'Semver (e.g. 1.3.2) to tag this build with. For releases cut by release-please, whose tag is pushed with GITHUB_TOKEN and so cannot trigger a tag-filtered build — the caller passes the version instead. Empty = no version tags.'
+        description: 'Semver (e.g. 1.3.2) to tag this build with. For releases cut by release-please, whose tag is pushed with GITHUB_TOKEN and so cannot trigger a tag-filtered build — the caller passes the version instead. Its X.Y tag stays where it is once the repository has a tag vX.Y.Z or X.Y.Z of a later patch of that minor. Empty = no version tags.'
         required: false
         type: string
         default: ''
@@ -379,8 +379,19 @@ jobs:
           LATEST: ${{ inputs.latest }}
           GUARD: ${{ steps.guard.outputs.latest }}
           RELEASE_VERSION: ${{ inputs.release_version }}
+          TAG_SUFFIX: ${{ inputs.tag_suffix }}
         run: |
           set -euo pipefail
+          # ls-remote within 30 seconds, tried three times, since a busy answer passes in seconds. Its code 2 (no such ref) is an answer.
+          asked() {
+            local try out code
+            for try in 1 2 3; do
+              code=0; out=$(timeout 30 git ls-remote "$@") || code=$?
+              case "$code" in 0) printf '%s\n' "$out"; return 0 ;; 2) return 2 ;; esac
+              [ "$try" -eq 3 ] || sleep 5
+            done
+            return "$code"
+          }
           # of_run: the tags that the ref of the run gives (its branch, pr-N, a pushed version tag). tagged: a rule is on.
           of_run=true; sha_tag=true; released=true; tagged=true
           [ -n "$RELEASE_VERSION" ] || released=false
@@ -396,7 +407,7 @@ jobs:
               echo "::notice::This build may not move latest and has no release_version, so no tag is left and nothing is pushed."
             fi
           elif [[ "$REF" == refs/heads/* ]]; then
-            if ! head=$(git ls-remote --exit-code origin "$REF" | cut -f1); then
+            if ! head=$(asked --exit-code origin "$REF" | cut -f1); then
               echo "::error::Could not read ${REF#refs/heads/} from origin, so nothing is published."
               exit 1
             fi
@@ -405,6 +416,26 @@ jobs:
               echo "::warning::${REF#refs/heads/} has moved on to ${head:0:7}, so this build of ${SHA:0:7} skips its branch tag and latest."
             fi
           fi
+          # X.Y follows the highest patch of its minor: this fails, and says so, when origin has a tag for a later patch than version $1.
+          newest() {
+            local version="${1#v}" line patch tags name found
+            [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)$ ]] || return 0
+            line="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"; patch="${BASH_REMATCH[3]}"
+            if ! tags=$(asked --tags --refs origin "v${line}.*" "${line}.*"); then
+              echo "::error::Could not read the tags of origin, so nothing is published."
+              exit 1
+            fi
+            while read -r _ name; do
+              name="${name#refs/tags/}"; name="${name#v}"; found="${name#"${line}".}"
+              if [ "$found" != "$name" ] && [[ "$found" =~ ^[0-9]+$ ]] && [ "$found" -gt "$patch" ]; then
+                echo "::notice::${name} is out, so this build of ${version} leaves the tag ${line}${TAG_SUFFIX} where it is."
+                return 1
+              fi
+            done <<< "$tags"
+          }
+          run_minor="$of_run"; released_minor="$released"
+          if [ "$run_minor" = true ] && [[ "$REF" == refs/tags/* ]]; then newest "${REF#refs/tags/}" || run_minor=false; fi
+          if [ "$released_minor" = true ]; then newest "$RELEASE_VERSION" || released_minor=false; fi
           built=$(git rev-parse HEAD)
           {
             echo "built=$built"
@@ -413,11 +444,11 @@ jobs:
             echo "type=ref,event=branch,enable=${of_run}"
             echo "type=ref,event=pr,enable=${of_run}"
             echo "type=semver,pattern={{version}},enable=${of_run}"
-            echo "type=semver,pattern={{major}}.{{minor}},enable=${of_run}"
+            echo "type=semver,pattern={{major}}.{{minor}},enable=${run_minor}"
             echo "type=sha,prefix=sha-,format=short,enable=${sha_tag}"
             echo "type=raw,value=latest,enable=${latest}"
             echo "type=semver,pattern={{version}},value=${RELEASE_VERSION},enable=${released}"
-            echo "type=semver,pattern={{major}}.{{minor}},value=${RELEASE_VERSION},enable=${released}"
+            echo "type=semver,pattern={{major}}.{{minor}},value=${RELEASE_VERSION},enable=${released_minor}"
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
