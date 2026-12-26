@@ -95,11 +95,12 @@ def _act(tmp_path, *fetch_options, **inputs):
 def _act_without_waiting(tmp_path, monkeypatch, capsys, **inputs):
     """Run the step's script in process with its pauses only recorded; return its exit code, messages, pauses and outputs."""
     work, out, env = _stage(tmp_path, **inputs)
-    pauses = []
+    sleep, pauses = time.sleep, []
     for name, value in env.items():
         monkeypatch.setenv(name, value)
     monkeypatch.chdir(work)
-    monkeypatch.setattr(time, "sleep", pauses.append)
+    # subprocess waits for a child through time.sleep too, a few milliseconds at a time: those waits stay real.
+    monkeypatch.setattr(time, "sleep", lambda seconds: pauses.append(seconds) if seconds >= 1 else sleep(seconds))
     code = runpy.run_path(str(ACTION_DIR / "release_line.py"))["main"]()
     return code, capsys.readouterr().out.splitlines(), pauses, _written(out)
 
@@ -227,22 +228,35 @@ def test_a_release_lookup_that_does_not_answer_is_tried_again(tmp_path, monkeypa
                     {"tag": "v1.2.0", "version": "1.2.0", "sha": sha, "build_args": f"BASE_IMAGE=alpine:3.25{A}", "build": "true"})
 
 
-@pytest.mark.parametrize("pushed,before,built,build", [
-    pytest.param({"BASE_IMAGE": "alpine:3.25" + B, "APP_VERSION": "2"}, None, "alpine:3.25" + B, "false", id="another line of the Dockerfile"),
-    pytest.param({"BASE_IMAGE": "alpine:4.0" + C}, None, "alpine:3.25" + B, "false", id="a base image on a line that waits"),
-    pytest.param({"BASE_IMAGE": "alpine:3.25" + C}, None, "alpine:3.25" + C, "true", id="a new digest"),
-    pytest.param({"BASE_IMAGE": "alpine:3.25" + B, "APP_VERSION": "2"}, "0" * 40, "alpine:3.25" + B, "true",
+NOTHING = "::notice::This push changed no base image that the build of v1.0.0 takes, so there is nothing to build."
+WAITS = f"::notice::BASE_IMAGE: `main` has alpine:4.0{C}. The build of v1.0.0 keeps alpine:3.25{B} until the next release."
+
+
+@pytest.mark.parametrize("pushed,before,built,says", [
+    pytest.param({"BASE_IMAGE": "alpine:3.25" + B, "APP_VERSION": "2"}, None, "alpine:3.25" + B, [NOTHING], id="another line of the Dockerfile"),
+    pytest.param({"BASE_IMAGE": "alpine:4.0" + C}, None, "alpine:3.25" + B, [WAITS, NOTHING], id="a base image on a line that waits"),
+    pytest.param({"BASE_IMAGE": "alpine:3.25" + C}, None, "alpine:3.25" + C, [], id="a new digest"),
+    pytest.param({"BASE_IMAGE": "alpine:3.25" + B, "APP_VERSION": "2"}, "0" * 40, "alpine:3.25" + B, [],
                  id="another line, from a commit the checkout does not have"),
 ])
-def test_a_push_is_built_unless_it_is_known_to_have_changed_no_base_image_the_build_takes(tmp_path, pushed, before, built, build):
+def test_a_push_is_built_unless_it_is_known_to_have_changed_no_base_image_the_build_takes(tmp_path, pushed, before, built, says):
     origin = tmp_path / "origin"
     sha = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A}, tag="v1.0.0")
     earlier = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + B})
     _commit(origin, pushed)
     run, outputs = _act(tmp_path, tag="v1.0.0", before=before or earlier)
-    nothing = "::notice::This push changed no base image that the build of v1.0.0 takes, so there is nothing to build."
-    assert (run.returncode, run.stdout.splitlines()) == (0, [nothing] if build == "false" else [])
-    assert outputs == {"tag": "v1.0.0", "version": "1.0.0", "sha": sha, "build_args": f"BASE_IMAGE={built}", "build": build}
+    assert (run.returncode, run.stdout.splitlines()) == (0, says)
+    assert outputs == {"tag": "v1.0.0", "version": "1.0.0", "sha": sha, "build_args": f"BASE_IMAGE={built}",
+                       "build": str(NOTHING not in says).lower()}
+
+
+def test_a_push_that_brings_the_release_itself_is_built(tmp_path):
+    origin = tmp_path / "origin"
+    before = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A})
+    sha = _commit(origin, {"BASE_IMAGE": "alpine:3.25" + A, "APP_VERSION": "2"}, tag="v1.0.0")
+    run, outputs = _act(tmp_path, tag="v1.0.0", before=before)
+    assert (run.returncode, run.stdout) == (0, "")
+    assert outputs == {"tag": "v1.0.0", "version": "1.0.0", "sha": sha, "build_args": f"BASE_IMAGE=alpine:3.25{A}", "build": "true"}
 
 
 @pytest.mark.parametrize("given,error", [

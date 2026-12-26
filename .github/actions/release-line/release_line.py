@@ -94,13 +94,13 @@ def resolve(release: str, head: str, dockerfile: str) -> dict[str, str]:
 
 
 def pushed_nothing(release: str, before: str, dockerfile: str, args: dict[str, str]) -> bool:
-    """Whether a push left the release's base images as `before`, the commit it started from, had them. No `before`: False."""
+    """Whether a push onto `before`, a commit that had the release already, left the release's base images as they were. No `before`: False."""
     if not before:
         return False
     if not re.fullmatch(r"[0-9a-f]{40}", before):
         raise Fail(f"`{before}` is not a commit id: `before` takes `github.event.before`.")
-    # A commit this checkout does not have (a new branch, a forced push) filters nothing.
-    if run("git", "cat-file", "-e", f"{before}^{{commit}}").returncode:
+    # A commit this checkout does not have (a new branch, a forced push), or one that does not hold the release, filters nothing.
+    if run("git", "merge-base", "--is-ancestor", release, before).returncode:
         return False
     return resolve(release, before, dockerfile) == args
 
@@ -149,10 +149,9 @@ def plan() -> dict[str, str]:
     if not git("ls-tree", sha, "--", dockerfile):
         raise Fail(f"The release ({sha}) has no {dockerfile}.")
     args = resolve(sha, head, dockerfile)
+    report(tag, branch, dockerfile, args, base_args(head, dockerfile))
     build = not pushed_nothing(sha, before, dockerfile, args)
-    if build:
-        report(tag, branch, dockerfile, args, base_args(head, dockerfile))
-    else:
+    if not build:
         say("notice", f"This push changed no base image that the build of {tag} takes, so there is nothing to build.")
     return {"tag": tag, "version": tag.removeprefix("v"), "sha": sha,
             "build_args": "\n".join(f"{name}={value}" for name, value in sorted(args.items())), "build": str(build).lower()}
