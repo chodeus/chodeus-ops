@@ -18,7 +18,7 @@
   "prHourlyLimit": 2,
   "rangeStrategy": "bump",
   "lockFileMaintenance": {
-    "description": "Renovate hands the 3-day age to the package managers that take one (npm's --before, Poetry); npm retries without it when a requirement has no version that old. timestamp-optional lets the status check pass, as a refresh has no release date; logLevelRemap below keeps the warning that setting logs off the Dependency Dashboard.",
+    "description": "The 3-day age reaches npm as --before, so a refresh takes no younger version unless a requirement has no older one. A refresh has no release date: timestamp-optional lets its status pass, and logLevelRemap below keeps that setting's warning off the Dependency Dashboard.",
     "enabled": true,
     "schedule": ["before 5am on monday"],
     "minimumReleaseAge": "3 days",
@@ -39,14 +39,14 @@
   },
   "packageRules": [
     {
-      "description": "Auto-merge minor + patch + pin updates after CI passes (minors added 2026-07-21 once required status checks landed fleet-wide). The rules below make a new version wait first. Digest bumps have their own rules below: GitHub Actions after a 7-day release age, Dockerfile bases after a 3-day release age, docker-compose immediately.",
+      "description": "Auto-merge minor + patch + pin updates after CI passes (minors added 2026-07-21 once required status checks landed fleet-wide). Some new versions wait first, by the rules below. Digest bumps have their own rules below: GitHub Actions after a 7-day release age, Dockerfile bases after a 3-day release age, docker-compose immediately.",
       "matchUpdateTypes": ["minor", "patch", "pin"],
       "automerge": true,
       "automergeType": "pr",
       "platformAutomerge": true
     },
     {
-      "description": "A major, minor or patch update of a package from npm, PyPI, NuGet or RubyGems is offered only once its version is at least 3 days old, so a hijacked release has time to be pulled. A security update does not wait, a release with no date stays held, and a repository's own rule can set another age.",
+      "description": "A new version of a package from npm, PyPI, NuGet or RubyGems is offered once it is 3 days old, so a hijacked release has time to be pulled. A security update does not wait, a release with no date stays held, and a repository's own rule can set another age.",
       "matchDatasources": ["npm", "pypi", "nuget", "rubygems"],
       "matchUpdateTypes": ["major", "minor", "patch"],
       "minimumReleaseAge": "3 days"
@@ -60,7 +60,7 @@
       "platformAutomerge": true
     },
     {
-      "description": "Auto-merge Dockerfile base-image digest bumps once the tag was last pushed at least 3 days ago. Docker Hub supplies that timestamp; a base on a registry without one (GHCR, Quay) is held rather than merged. The repo's required image build is the gate, so a base that breaks the image fails its PR instead of main. Only version tags qualify: a floating tag (latest, lts, a codename) can carry a major jump, so its digest bumps stay manual. Renovate waits before it opens the PR; the PR's renovate/stability-days status never turns green, so a repository without GitHub auto-merge merges it by hand.",
+      "description": "Auto-merge Dockerfile base-image digest bumps once the tag was last pushed at least 3 days ago. Docker Hub supplies that timestamp; a base on a registry without one (GHCR, Quay) is held rather than merged. The repo's required image build is the gate, so a base that breaks the image fails its PR instead of main. Only version tags qualify: a floating tag (latest, lts, a codename) can carry a major jump, so its digest bumps stay manual. The wait is at the lookup and the PR's renovate/stability-days status stays pending, so a repository without GitHub auto-merge merges it by hand.",
       "matchManagers": ["dockerfile"],
       "matchUpdateTypes": ["digest"],
       "matchCurrentValue": "/^v?\\d/",
@@ -70,7 +70,7 @@
       "platformAutomerge": true
     },
     {
-      "description": "Auto-merge digest bumps in workflow files after 7 days; as above, Renovate waits before it opens the PR. An image ages as a Dockerfile base does. An action ages by the newest version behind its pinned tag, so the wait covers a new release only: a tag that is moved with no new version behind it can pass at once. chodeus-ops is excluded by a rule below.",
+      "description": "Auto-merge digest bumps in workflow files after 7 days, held at the lookup as above. An image ages as a Dockerfile base does; an action ages by the newest version behind its pinned tag, so a tag that is moved with no new version behind it can pass at once. chodeus-ops is excluded by a rule below.",
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["digest"],
       "minimumReleaseAge": "7 days",
@@ -88,20 +88,11 @@
       "prBodyNotes": ["A version tag now points to another commit than the pinned one. Compare the two commits before merging."]
     },
     {
-      "description": "A major, minor or patch update of an action, of a reusable workflow or of a tool that an action downloads from GitHub releases by version (trivy-action's version) is offered only once its version is at least 7 days old. Not setup-node's and setup-python's versions: they move with their images, which do not wait.",
-      "matchManagers": ["github-actions"],
-      "matchDatasources": ["github-tags", "github-releases"],
-      "matchDepNames": ["!node", "!python"],
+      "description": "A new version from GitHub (an action, a reusable workflow, or a release or tag that a workflow input or a regex manager pins) is offered once it is 7 days old. Not setup-node's and setup-python's versions, which move with their images, nor a chodeus release, nor the Unraid versions the plugins test against.",
+      "matchDatasources": ["github-tags", "github-releases", "github-release-attachments"],
+      "matchDepNames": ["!node", "!python", "!chodeus/**", "!unraid/webgui"],
       "matchUpdateTypes": ["major", "minor", "patch"],
       "minimumReleaseAge": "7 days"
-    },
-    {
-      "description": "A GitHub release that a regex manager pins (s6-overlay, rclone, actionlint) waits 3 days like a package, except a chodeus release. Pins on tags (the Unraid rows) and on a release file's hash are left as they are.",
-      "matchManagers": ["custom.regex"],
-      "matchDatasources": ["github-releases"],
-      "matchDepNames": ["!chodeus/**"],
-      "matchUpdateTypes": ["major", "minor", "patch"],
-      "minimumReleaseAge": "3 days"
     },
     {
       "description": "Never let Renovate touch a chodeus/chodeus-ops reusable-workflow pin. Those pins are rollout decisions bumped by hand when a shared workflow changes, and Renovate's lagging view of main has already proposed rolling a fresh pin back (appdata.cleanup.ng#7, BeatsCheck#26).",
