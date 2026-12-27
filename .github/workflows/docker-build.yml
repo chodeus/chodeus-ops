@@ -64,7 +64,7 @@ on:
         type: string
         default: ''
       release_version:
-        description: "Semver (e.g. 1.3.2) to tag this build with. For releases cut by release-please, whose tag is pushed with GITHUB_TOKEN and so cannot trigger a tag-filtered build — the caller passes the version instead. Its X.Y tag stays where it is once the repository has a tag vX.Y.Z or X.Y.Z of a later patch of that minor. 'auto' reads the version from the repository: in a run of a push to the default branch, the highest tag vX.Y.Z that points at the commit of the run; in any other run it gives no version. So it is not for a release that the automerge of release-please.yml cuts: that release gets its tag in a dispatched run. The call must need the job that cuts the release, so that the tag is there. With ref, 'auto' is refused. Empty = no version tags."
+        description: "Semver (e.g. 1.3.2) to tag this build with. For releases cut by release-please, whose tag is pushed with GITHUB_TOKEN and so cannot trigger a tag-filtered build — the caller passes the version instead. Its X.Y tag stays where it is once the repository has a tag vX.Y.Z or X.Y.Z of a later patch of that minor. 'auto' reads the version from the repository when the call starts: in a run of a push to the default branch, the highest tag vX.Y.Z that points at the commit of the run; in any other run it gives no version. So it is not for a release that the automerge of release-please.yml cuts: that release gets its tag in a dispatched run. The call must need the job that cuts the release, so that the tag is there. With ref, 'auto' is refused. Empty = no version tags."
         required: false
         type: string
         default: ''
@@ -107,16 +107,20 @@ on:
         value: ${{ jobs.build.outputs.pushed }}
 
 jobs:
-  # Single owner of what this invocation publishes: the image, the normalized
-  # platforms, and one id per leg keying its cache scope and SARIF category.
+  # Single owner of what this invocation publishes: the image, the normalized platforms, one id per leg
+  # keying its cache scope and SARIF category, the release version, and the labels with their flavor.
   plan:
-    permissions: {}
+    # contents: the checkout, for the id of the commit that is built and for the tags of origin that 'auto' reads.
+    permissions:
+      contents: read
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.split.outputs.image }}
       platforms: ${{ steps.split.outputs.platforms }}
       list: ${{ steps.split.outputs.list }}
       cache_from: ${{ steps.split.outputs.cache_from }}
+      version: ${{ steps.version.outputs.version }}
+      labels: ${{ steps.labels.outputs.labels }}
     steps:
       # Two invocations differing only in `target` resolve the same image name and
       # the same tags, so a later push replaces the earlier target. This warns
@@ -190,6 +194,86 @@ jobs:
             jq -r '.[] | "type=gha,scope=\(.id)"' <<< "$list"
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
+
+      # For the id of the commit that is built. 'auto' also reads origin through it: `git ls-remote` gets its remote and its token.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+
+      # As git names it in the checkout: with ref it can be another commit than that of the run, and a ref can be the id of an annotated tag.
+      - name: Read the commit that is built
+        id: commit
+        run: |
+          set -euo pipefail
+          built=$(git rev-parse HEAD)
+          echo "built=${built}" >> "$GITHUB_OUTPUT"
+
+      - name: Resolve the release version
+        id: version
+        env:
+          REF: ${{ github.ref }}
+          SHA: ${{ github.sha }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          EVENT: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # asked and tags_of are those of `Decide the tags`: a test holds the two copies equal.
+          # ls-remote within 30 seconds, tried three times, since a busy answer passes in seconds. Its code 2 (no such ref) is an answer.
+          asked() {
+            local try out code
+            for try in 1 2 3; do
+              code=0; out=$(timeout 30 git ls-remote "$@") || code=$?
+              case "$code" in 0) printf '%s\n' "$out"; return 0 ;; 2) return 2 ;; esac
+              [ "$try" -eq 3 ] || sleep 5
+            done
+            return "$code"
+          }
+          # Puts the tags of origin that match in `tags`. A read that fails stops the build.
+          tags_of() {
+            if ! tags=$(asked --tags "$@"); then
+              echo "::error::Could not read the tags of origin, so nothing is published."
+              exit 1
+            fi
+          }
+          # 'auto' is the release cut from the commit of a push to the default branch, and no version in any other run.
+          if [ "$RELEASE_VERSION" = auto ]; then
+            RELEASE_VERSION=""
+            if [ "$EVENT" = push ] && [ "$REF" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+              # No --refs: the commit of an annotated tag is on its `^{}` line.
+              tags_of origin 'v[0-9]*'
+              while read -r commit name; do
+                name="${name#refs/tags/v}"; name="${name%"^{}"}"
+                if [ "$commit" = "$SHA" ] && [[ "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then RELEASE_VERSION+="${name}"$'\n'; fi
+              done <<< "$tags"
+              RELEASE_VERSION=$(sort -V <<< "$RELEASE_VERSION" | tail -n 1)
+              echo "The release cut from ${SHA}: ${RELEASE_VERSION:-none}."
+            else
+              echo "release_version 'auto' gives no version: this run is not a push to ${DEFAULT_BRANCH}."
+            fi
+          fi
+          echo "version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
+
+      # Made before any build, so that a build can carry them. `tags` only sets the `version` label, and tag_suffix ends it. With ref: the release version,
+      # else latest. With none: the version of the release or of the run's tag, else its branch or pr-N, else latest if the caller gives true, else sha-.
+      - name: Compute labels
+        id: labels
+        uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
+        with:
+          # Also the flavor of `Compute tags`, through this anchor. latest=false leaves latest to its rule in `Decide the tags`:
+          # the action's default also adds it for any semver tag, including one on an older commit.
+          flavor: &flavor ${{ inputs.tag_suffix != '' && format('latest=false,suffix={0},onlatest=true', inputs.tag_suffix) || 'latest=false' }}
+          # The commit that is built: with ref it can be another than the commit of the run, which the action would name.
+          labels: org.opencontainers.image.revision=${{ steps.commit.outputs.built }}
+          # The rules of `Decide the tags`, without what that step asks origin and the guard: the label can name a tag that the build does not get.
+          tags: |
+            type=ref,event=branch,enable=${{ inputs.ref == '' }}
+            type=ref,event=pr,enable=${{ inputs.ref == '' }}
+            type=semver,pattern={{version}},enable=${{ inputs.ref == '' }}
+            type=sha,prefix=sha-,format=short,enable=${{ inputs.ref == '' }}
+            type=raw,value=latest,enable=${{ inputs.ref != '' || inputs.latest == 'true' }}
+            type=semver,pattern={{version}},value=${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.version != '' }}
 
   # Build and scan every published platform locally, with no push, so findings
   # land BEFORE anything reaches GHCR. The push only runs if every leg passes.
@@ -424,12 +508,18 @@ jobs:
           BUILT_REF: ${{ inputs.ref }}
           LATEST: ${{ inputs.latest }}
           GUARD: ${{ steps.guard.outputs.latest }}
-          RELEASE_VERSION: ${{ inputs.release_version }}
+          RELEASE_VERSION: ${{ needs.plan.outputs.version }}
+          ASKED_VERSION: ${{ inputs.release_version }}
+          LABELS: ${{ needs.plan.outputs.labels }}
           TAG_SUFFIX: ${{ inputs.tag_suffix }}
-          EVENT: ${{ github.event_name }}
-          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
+          # GitHub hands on no job output that holds the value of a secret: an output of `plan` can be missing here. Its labels are never empty,
+          # and it passes the caller's own version on as it is, so a build that has no labels or another version stops.
+          if [ -z "$LABELS" ] || { [ "$ASKED_VERSION" != auto ] && [ "$RELEASE_VERSION" != "$ASKED_VERSION" ]; }; then
+            echo "::error::The plan job's labels or release version did not reach this job, so nothing is published. GitHub skips a job output that holds the value of a secret, and the plan job warns of each one that it skips: give this workflow no secret whose value is part of them."
+            exit 1
+          fi
           # ls-remote within 30 seconds, tried three times, since a busy answer passes in seconds. Its code 2 (no such ref) is an answer.
           asked() {
             local try out code
@@ -447,22 +537,6 @@ jobs:
               exit 1
             fi
           }
-          # 'auto' is the release cut from the commit of a push to the default branch, and no version in any other run.
-          if [ "$RELEASE_VERSION" = auto ]; then
-            RELEASE_VERSION=""
-            if [ "$EVENT" = push ] && [ "$REF" = "refs/heads/${DEFAULT_BRANCH}" ]; then
-              # No --refs: the commit of an annotated tag is on its `^{}` line.
-              tags_of origin 'v[0-9]*'
-              while read -r commit name; do
-                name="${name#refs/tags/v}"; name="${name%"^{}"}"
-                if [ "$commit" = "$SHA" ] && [[ "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then RELEASE_VERSION+="${name}"$'\n'; fi
-              done <<< "$tags"
-              RELEASE_VERSION=$(sort -V <<< "$RELEASE_VERSION" | tail -n 1)
-              echo "The release cut from ${SHA}: ${RELEASE_VERSION:-none}."
-            else
-              echo "release_version 'auto' gives no version: this run is not a push to ${DEFAULT_BRANCH}."
-            fi
-          fi
           # of_run: the tags that the ref of the run gives (its branch, pr-N, a pushed version tag). tagged: a rule is on.
           of_run=true; sha_tag=true; released=true; tagged=true
           [ -n "$RELEASE_VERSION" ] || released=false
@@ -504,9 +578,7 @@ jobs:
           run_minor="$of_run"; released_minor="$released"
           if [ "$run_minor" = true ] && [[ "$REF" == refs/tags/* ]]; then newest "${REF#refs/tags/}" || run_minor=false; fi
           if [ "$released_minor" = true ]; then newest "$RELEASE_VERSION" || released_minor=false; fi
-          built=$(git rev-parse HEAD)
           {
-            echo "built=$built"
             echo "tagged=$tagged"
             echo 'rules<<EOF'
             echo "type=ref,event=branch,enable=${of_run}"
@@ -532,11 +604,9 @@ jobs:
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
         with:
           images: ${{ needs.plan.outputs.image }}
-          # latest=false leaves latest to its rule in `Decide the tags`; the action's
-          # default also adds it for any semver tag, including one on an older commit.
-          flavor: ${{ inputs.tag_suffix != '' && format('latest=false,suffix={0},onlatest=true', inputs.tag_suffix) || 'latest=false' }}
-          # The commit that was built: with ref it is not the commit of the run, which the action would name.
-          labels: org.opencontainers.image.revision=${{ steps.decide.outputs.built }}
+          # That of `Compute labels`, and no output of `plan`: GitHub hands none on that holds the value of a secret, and with no flavor
+          # the action leaves the suffix out and can add latest.
+          flavor: *flavor
           tags: ${{ steps.decide.outputs.rules }}
 
       - name: Build & push
@@ -549,7 +619,7 @@ jobs:
           platforms: ${{ needs.plan.outputs.platforms }}
           push: ${{ inputs.push }}
           tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+          labels: ${{ needs.plan.outputs.labels }}
           target: ${{ inputs.target }}
           build-args: ${{ inputs.build_args }}
           provenance: true
