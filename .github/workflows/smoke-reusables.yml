@@ -118,6 +118,8 @@ jobs:
       build_args: SMOKE_ARG=passed
       platforms: linux/amd64,linux/arm64
       push: false
+      # In a push to main, `plan` reads the tags of origin for 'auto' through its checkout, on a real runner.
+      release_version: auto
       smoke_healthcheck: true
       smoke_timeout: 60
       # The fixture's script builds FROM the scanned image, which only the runner's own builder can do.
