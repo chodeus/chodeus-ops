@@ -18,7 +18,7 @@
   "prHourlyLimit": 2,
   "rangeStrategy": "bump",
   "lockFileMaintenance": {
-    "description": "Renovate passes the 3-day age to npm as --before, so an npm refresh locks no younger version, and puts an older one back where the lock file alone held a younger one (a .npmrc min-release-age replaces --before). uv, pnpm and Bundler get no cutoff: their refresh takes the newest versions. If package.json requires a younger version, the npm refresh runs without the cutoff and can still auto-merge, or it fails; Renovate warns either way. A refresh has no release date: timestamp-optional lets its status pass, and logLevelRemap below keeps that setting's own warning off the Dependency Dashboard.",
+    "description": "Renovate passes the 3-day age to npm as --before, so an npm refresh locks no younger version (a .npmrc min-release-age replaces --before). Where the lock file alone held a younger one, such as a fix for a dependency of a dependency, the refresh can put the older one back: an overrides entry in package.json keeps that fix. uv, pnpm and Bundler get no cutoff: their refresh takes the newest versions. If package.json requires a younger version, the npm refresh runs without the cutoff and can still auto-merge, or it fails; Renovate warns either way. A refresh has no release date: timestamp-optional lets its status pass, and logLevelRemap below keeps that setting's own warning off the Dependency Dashboard.",
     "enabled": true,
     "schedule": ["before 5am on monday"],
     "minimumReleaseAge": "3 days",
@@ -41,7 +41,7 @@
   },
   "packageRules": [
     {
-      "description": "Auto-merge minor + patch + pin updates after CI passes (minors added 2026-07-21 once required status checks landed fleet-wide). Some new versions wait first, by the rules below. Digest bumps have their own rules below: GitHub Actions after a 7-day release age, Dockerfile bases after a 3-day release age, docker-compose immediately.",
+      "description": "Auto-merge minor + patch + pin updates after CI passes (minors added 2026-07-21 once required status checks landed fleet-wide). Some new versions wait first, by the rules below. Digest bumps have their own rules below: GitHub Actions after a 7-day release age (by hand behind a full version tag), Dockerfile bases after a 3-day release age, docker-compose immediately.",
       "matchUpdateTypes": ["minor", "patch", "pin"],
       "automerge": true,
       "automergeType": "pr",
@@ -72,7 +72,7 @@
       "platformAutomerge": true
     },
     {
-      "description": "Auto-merge digest bumps in workflow files after 7 days, held at the lookup as above. An image ages as a Dockerfile base does; an action ages by the newest version behind its pinned tag, so a tag that is moved with no new version behind it can pass at once. chodeus-ops is excluded by a rule below.",
+      "description": "Auto-merge digest bumps in workflow files after 7 days, held at the lookup as above. An image ages as a Dockerfile base does; an action ages by the newest version behind its pinned tag, so a tag that is moved with no new version behind it can pass at once. Rules below exclude chodeus-ops, and a digest bump behind a full version tag, which is merged by hand.",
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["digest"],
       "minimumReleaseAge": "7 days",
