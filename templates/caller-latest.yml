@@ -47,7 +47,7 @@ jobs:
           # release-line reads the tags and the history of the default branch.
           fetch-depth: 0
       - id: line
-        uses: chodeus/chodeus-ops/.github/actions/release-line@6eec16813f2c1ec1617d76e0b05c04d889b7ecff # main
+        uses: chodeus/chodeus-ops/.github/actions/release-line@05cc4752d8fa6e3dd74da5ba5e7e267e323b60be # main
         with:
           # dockerfile: deploy/docker/Dockerfile   # when the Dockerfile is not at the root; the push path above too
           tag: ${{ inputs.tag }}
@@ -63,7 +63,7 @@ jobs:
       packages: write
       security-events: write
     # The workflow that builds the branch gives docker-build `latest: 'false'`, or it would move `latest` too.
-    uses: chodeus/chodeus-ops/.github/workflows/docker-build.yml@6eec16813f2c1ec1617d76e0b05c04d889b7ecff # main
+    uses: chodeus/chodeus-ops/.github/workflows/docker-build.yml@05cc4752d8fa6e3dd74da5ba5e7e267e323b60be # main
     with:
       # dockerfile_path: deploy/docker/Dockerfile
       # build_context: deploy/docker
@@ -82,7 +82,7 @@ jobs:
     # Not when there was nothing to build, and not for a cancelled run.
     if: ${{ always() && (needs.line.result == 'failure' || needs.build.result == 'failure' || needs.build.result == 'success') }}
     permissions: {}
-    uses: chodeus/chodeus-ops/.github/workflows/notify-discord.yml@6eec16813f2c1ec1617d76e0b05c04d889b7ecff # main
+    uses: chodeus/chodeus-ops/.github/workflows/notify-discord.yml@05cc4752d8fa6e3dd74da5ba5e7e267e323b60be # main
     with:
       event_type: build
       # warning: the build passed and pushed nothing, because the guard kept `latest`. Its warning in the run says why.
