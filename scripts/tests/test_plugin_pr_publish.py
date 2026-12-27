@@ -20,7 +20,7 @@ OTHER = "fedcba9876543210fedcba9876543210fedcba98"
 WF = "88"
 
 # api answers from $GH_STATE/api/<endpoint>.json through the real jq; writes are logged to $GH_STATE/calls,
-# each with the text of its body or, for any other field, name=value
+# each with its fields in the order given: the text of a body, name=value for any other than created and per_page
 GH = r"""#!/usr/bin/env bash
 W=${GH_STATE:?}
 [ "$1" = api ] || { echo "gh stand-in: no answer for $*" >&2; exit 2; }
@@ -31,8 +31,8 @@ while [ $# -gt 0 ]; do
   --paginate) shift ;;
   --jq) jqx=$2; shift 2 ;;
   -X) method=$2; shift 2 ;;
-  -f) case $2 in created=*) created=${2#created=} ;; per_page=*) per_page=${2#per_page=} ;; body=*) body=${2#body=} ;;
-      *) body="${body:+$body }$2" ;; esac; shift 2 ;;
+  -f) case $2 in created=*) created=${2#created=} ;; per_page=*) per_page=${2#per_page=} ;;
+      body=*) body="${body:+$body }${2#body=}" ;; *) body="${body:+$body }$2" ;; esac; shift 2 ;;
   *) ep=$1; shift ;;
   esac
 done

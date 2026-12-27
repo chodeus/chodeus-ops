@@ -44,7 +44,7 @@ on:
         type: boolean
         default: true
       trivy_ignores:
-        description: "Trivy ignore files in the caller's repository, as paths from its root: plain files separated by commas, or one YAML file (.yml or .yaml). Both scans take them. A file that the checkout of this build does not have stops the leg. Empty: Trivy's own default, the file .trivyignore at the root of the checkout if it has one."
+        description: "Trivy ignore files in the caller's repository, as paths from its root: one YAML file (.yml or .yaml), or plain files separated by commas. The scan action joins plain files as they are into a file named trivyignores at the root of the checkout: end each with a newline, and give none that name there. Both scans take them. A file that the checkout of this build does not have stops the leg. Empty: Trivy's own default, the file .trivyignore at the root of the checkout if it has one."
         required: false
         type: string
         default: ''
