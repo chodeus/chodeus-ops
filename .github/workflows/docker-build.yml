@@ -43,6 +43,11 @@ on:
         required: false
         type: boolean
         default: true
+      trivy_ignores:
+        description: "Trivy ignore files in the caller's repository, as paths from its root: one YAML file (.yml or .yaml), or plain files separated by commas. The scan action joins plain files as they are into a file named trivyignores at the root of the checkout: end each with a newline, and give none that name there. Both scans take them. A file that the checkout of this build does not have stops the leg. Empty: Trivy's own default, the file .trivyignore at the root of the checkout if it has one."
+        required: false
+        type: string
+        default: ''
       target:
         description: 'Dockerfile stage to build. Empty builds the final stage. Callers with a multi-stage image (e.g. lean + full) invoke this workflow once per target, and must give each one distinct references via image_name or tag_suffix.'
         required: false
@@ -59,7 +64,7 @@ on:
         type: string
         default: ''
       release_version:
-        description: 'Semver (e.g. 1.3.2) to tag this build with. For releases cut by release-please, whose tag is pushed with GITHUB_TOKEN and so cannot trigger a tag-filtered build — the caller passes the version instead. Its X.Y tag stays where it is once the repository has a tag vX.Y.Z or X.Y.Z of a later patch of that minor. Empty = no version tags.'
+        description: "Semver (e.g. 1.3.2) to tag this build with. For releases cut by release-please, whose tag is pushed with GITHUB_TOKEN and so cannot trigger a tag-filtered build — the caller passes the version instead. Its X.Y tag stays where it is once the repository has a tag vX.Y.Z or X.Y.Z of a later patch of that minor. 'auto' reads the version from the repository: in a run of a push to the default branch, the highest tag vX.Y.Z that points at the commit of the run; in any other run it gives no version. So it is not for a release that the automerge of release-please.yml cuts: that release gets its tag in a dispatched run. The call must need the job that cuts the release, so that the tag is there. With ref, 'auto' is refused. Empty = no version tags."
         required: false
         type: string
         default: ''
@@ -83,6 +88,16 @@ on:
         required: false
         type: number
         default: 120
+      test_script:
+        description: "A script in the caller's repository, as a path from its root. Each scan leg runs it with the image it scans as the only argument; a run that fails stops the leg, so nothing is pushed. It runs with the runner's own Docker builder, so a `docker build` in it can start FROM that image. Empty: no test."
+        required: false
+        type: string
+        default: ''
+      test_timeout_minutes:
+        description: 'Minutes that one run of test_script may take.'
+        required: false
+        type: number
+        default: 15
     secrets:
       DISCORD_WEBHOOK_URL:
         required: false
@@ -124,6 +139,7 @@ jobs:
           TARGET: ${{ inputs.target }}
           BUILT_REF: ${{ inputs.ref }}
           LATEST: ${{ inputs.latest }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
           set -euo pipefail
           case "$LATEST" in
@@ -133,6 +149,11 @@ jobs:
           # A name can move between the scan legs and the push, and the push would be of a commit that no leg scanned.
           if [ -n "$BUILT_REF" ] && [[ ! "$BUILT_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::ref must be a full commit id, got '${BUILT_REF}'."
+            exit 1
+          fi
+          # 'auto' reads the tags at the commit of the run, and a build with ref is of another commit.
+          if [ -n "$BUILT_REF" ] && [ "$RELEASE_VERSION" = auto ]; then
+            echo "::error::With ref, release_version must be the version itself: 'auto' reads the tags at the commit of the run, not at ref."
             exit 1
           fi
           # The guard that decides 'auto' for a ref reads the tag `latest`, never `latest<suffix>`.
@@ -275,6 +296,7 @@ jobs:
           image-ref: chodeus-scan:${{ github.sha }}
           severity: ${{ inputs.trivy_report_severity }}
           ignore-unfixed: ${{ inputs.trivy_ignore_unfixed }}
+          trivyignores: ${{ inputs.trivy_ignores }}
           exit-code: '0'
           format: table
           output: trivy-report.txt
@@ -303,6 +325,7 @@ jobs:
           image-ref: chodeus-scan:${{ github.sha }}
           severity: ${{ inputs.trivy_severity }}
           ignore-unfixed: ${{ inputs.trivy_ignore_unfixed }}
+          trivyignores: ${{ inputs.trivy_ignores }}
           exit-code: '1'
           format: sarif
           # Without it the action drops `severity` for SARIF, so any fixable finding failed the gate
@@ -319,13 +342,32 @@ jobs:
           # Per leg, target included: a repeated category in one run fails the upload.
           category: trivy-image-${{ matrix.id }}
 
+      # Last in the leg, so a failed test leaves the scan's report and upload as they are.
+      - name: Test the image (test_script)
+        id: test
+        if: ${{ inputs.test_script != '' }}
+        timeout-minutes: ${{ inputs.test_timeout_minutes }}
+        env:
+          SCRIPT: ${{ inputs.test_script }}
+          IMAGE: chodeus-scan:${{ github.sha }}
+          # The runner's own builder, which sees the loaded image. The one that Buildx set up cannot.
+          BUILDX_BUILDER: default
+        run: |
+          set -euo pipefail
+          script="./${SCRIPT}"
+          if [ ! -f "$script" ] || [ ! -x "$script" ]; then
+            echo "::error::test_script '${SCRIPT}' is not an executable file in the checkout of this build."
+            exit 1
+          fi
+          "$script" "$IMAGE"
+
   build:
     needs: [plan, scan]
     # Only exists when actually publishing, so a verification run never holds a
     # token with packages: write. Every platform is already built in scan.
     if: ${{ inputs.push }}
     # One publish at a time per image, tag_suffix and ref of the run, whichever workflow calls this; builds with the `ref` input share one
-    # group per image and tag_suffix. queue: max keeps every waiting run, where the default replaces a pending one and would drop a release build.
+    # group per image and tag_suffix. queue: max lets up to 100 runs wait, where the default replaces a pending one and would drop a release build.
     concurrency:
       group: docker-publish-${{ needs.plan.outputs.image }}${{ inputs.tag_suffix }}-${{ inputs.ref != '' && 'ref' || github.ref }}
       queue: max
@@ -380,6 +422,8 @@ jobs:
           GUARD: ${{ steps.guard.outputs.latest }}
           RELEASE_VERSION: ${{ inputs.release_version }}
           TAG_SUFFIX: ${{ inputs.tag_suffix }}
+          EVENT: ${{ github.event_name }}
+          DEFAULT_BRANCH: ${{ github.event.repository.default_branch }}
         run: |
           set -euo pipefail
           # ls-remote within 30 seconds, tried three times, since a busy answer passes in seconds. Its code 2 (no such ref) is an answer.
@@ -392,6 +436,29 @@ jobs:
             done
             return "$code"
           }
+          # Puts the tags of origin that match in `tags`. A read that fails stops the build.
+          tags_of() {
+            if ! tags=$(asked --tags "$@"); then
+              echo "::error::Could not read the tags of origin, so nothing is published."
+              exit 1
+            fi
+          }
+          # 'auto' is the release cut from the commit of a push to the default branch, and no version in any other run.
+          if [ "$RELEASE_VERSION" = auto ]; then
+            RELEASE_VERSION=""
+            if [ "$EVENT" = push ] && [ "$REF" = "refs/heads/${DEFAULT_BRANCH}" ]; then
+              # No --refs: the commit of an annotated tag is on its `^{}` line.
+              tags_of origin 'v[0-9]*'
+              while read -r commit name; do
+                name="${name#refs/tags/v}"; name="${name%"^{}"}"
+                if [ "$commit" = "$SHA" ] && [[ "$name" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then RELEASE_VERSION+="${name}"$'\n'; fi
+              done <<< "$tags"
+              RELEASE_VERSION=$(sort -V <<< "$RELEASE_VERSION" | tail -n 1)
+              echo "The release cut from ${SHA}: ${RELEASE_VERSION:-none}."
+            else
+              echo "release_version 'auto' gives no version: this run is not a push to ${DEFAULT_BRANCH}."
+            fi
+          fi
           # of_run: the tags that the ref of the run gives (its branch, pr-N, a pushed version tag). tagged: a rule is on.
           of_run=true; sha_tag=true; released=true; tagged=true
           [ -n "$RELEASE_VERSION" ] || released=false
@@ -421,10 +488,7 @@ jobs:
             local version="${1#v}" line patch tags name found
             [[ "$version" =~ ^([0-9]+)\.([0-9]+)\.([0-9]+)(\+.*)?$ ]] || return 0
             line="${BASH_REMATCH[1]}.${BASH_REMATCH[2]}"; patch="${BASH_REMATCH[3]}"
-            if ! tags=$(asked --tags --refs origin "v${line}.*" "${line}.*"); then
-              echo "::error::Could not read the tags of origin, so nothing is published."
-              exit 1
-            fi
+            tags_of --refs origin "v${line}.*" "${line}.*"
             while read -r _ name; do
               name="${name#refs/tags/}"; name="${name#v}"; name="${name%%+*}"; found="${name#"${line}".}"
               if [ "$found" != "$name" ] && [[ "$found" =~ ^[0-9]+$ ]] && [ "$found" -gt "$patch" ]; then

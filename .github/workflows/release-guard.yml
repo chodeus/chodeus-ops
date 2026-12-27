@@ -1,0 +1,80 @@
+name: Reusable — release guard
+
+# For a repository whose work branch is promoted to its default branch before each release. Never require the status: only a release pull request gets it.
+# Call it on each push to either branch, after the release-please job and with `if: ${{ !cancelled() }}`, which runs it when that job is skipped.
+
+on:
+  workflow_call:
+    inputs:
+      work_branch:
+        description: 'The branch that is promoted to the default branch. A run sets the status of each release pull request: success when the default branch holds every commit of this branch, failure when it does not, error when the two cannot be compared.'
+        required: false
+        type: string
+        default: 'nightly'
+
+permissions: {}
+
+jobs:
+  guard:
+    # One at a time, so a run that read the branches earlier cannot set its status after a later run's.
+    # queue: max lets up to 100 runs wait their turn, where the default keeps only the newest waiting one.
+    concurrency:
+      group: release-guard
+      queue: max
+    # contents: the comparison. pull-requests: the list. statuses: the status on each head.
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    runs-on: ubuntu-latest
+    steps:
+      - name: Tell the release pull requests whether the work branch is promoted
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+          WORK: ${{ inputs.work_branch }}
+        run: |
+          set -euo pipefail
+          # gh api within 30 seconds, tried three times: one busy answer must not leave the status of an earlier run in place.
+          asked() {
+            local try out
+            for try in 1 2 3; do
+              if out=$(timeout 30 gh api "$@"); then printf '%s\n' "$out"; return 0; fi
+              [ "$try" -eq 3 ] || sleep 5
+            done
+            return 1
+          }
+          # Only a branch of this repository: a fork can borrow the name.
+          if ! heads=$(asked --paginate "repos/${GITHUB_REPOSITORY}/pulls?state=open&base=${BASE}&per_page=100" \
+            --jq ".[] | select(.head.repo.full_name == \"${GITHUB_REPOSITORY}\" and (.head.ref | startswith(\"release-please--\"))) | .head.sha"); then
+            echo "::error::Could not list the open pull requests, so no status is set."
+            exit 1
+          fi
+          if [ -z "$heads" ]; then
+            echo "No release pull request is open."
+            exit 0
+          fi
+          # Gives each head the status. A head that refuses it does not stop the others, and fails the job once they are done.
+          post() {
+            local head code=0
+            for head in $heads; do
+              if ! asked -X POST "repos/${GITHUB_REPOSITORY}/statuses/${head}" -f context=release-guard -f state="$1" -f description="$2" >/dev/null; then
+                echo "::error::Could not set the status of ${head}, so its pull request shows the status of an earlier run, if any."
+                code=1
+              fi
+            done
+            echo "${1}: ${2}"
+            return "$code"
+          }
+          # An answer that is no count gets `error` too: it replaces the success that an earlier run set.
+          if ! ahead=$(asked "repos/${GITHUB_REPOSITORY}/compare/${BASE}...${WORK}" --jq .ahead_by) || [[ ! "$ahead" =~ ^[0-9]+$ ]]; then
+            said="Could not compare ${WORK} with ${BASE}."
+            echo "::error::${said}"
+            post error "$said"
+            exit 1
+          fi
+          if [ "$ahead" -eq 0 ]; then
+            post success "${BASE} holds every commit of ${WORK}."
+          else
+            post failure "${WORK} has ${ahead} commit(s) that ${BASE} lacks. Promote ${WORK} before merging this."
+          fi

@@ -19,7 +19,8 @@ SHA = "0123456789abcdef0123456789abcdef01234567"
 OTHER = "fedcba9876543210fedcba9876543210fedcba98"
 WF = "88"
 
-# api answers from $GH_STATE/api/<endpoint>.json through the real jq; writes are logged to $GH_STATE/calls
+# api answers from $GH_STATE/api/<endpoint>.json through the real jq; writes are logged to $GH_STATE/calls,
+# each with its fields in the order given: the text of a body, name=value for any other than created and per_page
 GH = r"""#!/usr/bin/env bash
 W=${GH_STATE:?}
 [ "$1" = api ] || { echo "gh stand-in: no answer for $*" >&2; exit 2; }
@@ -30,12 +31,14 @@ while [ $# -gt 0 ]; do
   --paginate) shift ;;
   --jq) jqx=$2; shift 2 ;;
   -X) method=$2; shift 2 ;;
-  -f) case $2 in created=*) created=${2#created=} ;; per_page=*) per_page=${2#per_page=} ;; body=*) body=${2#body=} ;; esac; shift 2 ;;
+  -f) case $2 in created=*) created=${2#created=} ;; per_page=*) per_page=${2#per_page=} ;;
+      body=*) body="${body:+$body }${2#body=}" ;; *) body="${body:+$body }$2" ;; esac; shift 2 ;;
   *) ep=$1; shift ;;
   esac
 done
 ep=${ep#repos/o/r/}; ep=${ep%%\?*}
 grep -qxF -- "$ep" "$W/fail502" 2>/dev/null && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }
+grep -qxF -- "$ep" "$W/once502" 2>/dev/null && { rm "$W/once502"; echo "gh: Server Error (HTTP 502)" >&2; exit 1; }
 grep -qxF -- "$ep" "$W/gone404" 2>/dev/null && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
 case $method in PATCH|POST|DELETE) echo "$method $ep $body" >>"$W/calls"; exit 0 ;; esac
 f="$W/api/$ep.json"
@@ -128,8 +131,9 @@ class Stub:
     def role(self, login, permission):
         self.write(f"collaborators/{login}/permission", {"permission": permission})
 
-    def fail(self, *endpoints):
-        (self.dir / "fail502").write_text("".join(f"{e}\n" for e in endpoints))
+    def fail(self, *endpoints, once=False):
+        """A 502 from these endpoints on every call; with `once`, on the first such call only."""
+        (self.dir / ("once502" if once else "fail502")).write_text("".join(f"{e}\n" for e in endpoints))
 
     def gone(self, *endpoints):
         (self.dir / "gone404").write_text("".join(f"{e}\n" for e in endpoints))

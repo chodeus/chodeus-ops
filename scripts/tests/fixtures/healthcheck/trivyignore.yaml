@@ -1,0 +1,3 @@
+# smoke-reusables fixture for trivy_ignores: both scans run with this file. The image has no package, so no finding can match the entry.
+vulnerabilities:
+  - id: CVE-0000-00000

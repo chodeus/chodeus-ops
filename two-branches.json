@@ -1,0 +1,20 @@
+{
+  "$schema": "https://docs.renovatebot.com/renovate-schema.json",
+  "description": "For a repository with a work branch named nightly and a default branch named main that holds its releases. Renovate works on both branches: this preset changes nothing on nightly, and its two rules say which updates stay on for main. Callers: { \"extends\": [\"github>chodeus/chodeus-ops\", \"github>chodeus/chodeus-ops:release-line\", \"github>chodeus/chodeus-ops:two-branches\"] }",
+  "baseBranchPatterns": ["main", "nightly"],
+  "packageRules": [
+    {
+      "description": "On main, turns off every update but those of the images that a Dockerfile names: the rest land on nightly and reach main when nightly is promoted. A fix for a vulnerability alert still opens on both branches, because the default preset's vulnerabilityAlerts forces it on. No alert covers a pin on a GitHub release or on an image, so a fix in one that this rule turns off reaches main only when nightly is promoted.",
+      "matchBaseBranches": ["main"],
+      "matchManagers": ["!dockerfile"],
+      "enabled": false
+    },
+    {
+      "description": "A new major of an image that a Dockerfile names is not a refresh: it lands on nightly and reaches main when nightly is promoted.",
+      "matchBaseBranches": ["main"],
+      "matchManagers": ["dockerfile"],
+      "matchUpdateTypes": ["major"],
+      "enabled": false
+    }
+  ]
+}
