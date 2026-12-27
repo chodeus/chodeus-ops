@@ -18,6 +18,7 @@ on:
       - '.github/workflows/notify-discord.yml'
       - '.github/workflows/smoke-reusables.yml'
       - '.github/workflows/docker-build.yml'
+      - '.github/workflows/release-guard.yml'
       - '.github/actions/release-line/**'
       - 'scripts/tests/fixtures/healthcheck/**'
   # No paths filter: `smoke` must report on every pull request, or it cannot be a required check.
@@ -121,6 +122,8 @@ jobs:
       smoke_timeout: 60
       # The fixture's script builds FROM the scanned image, which only the runner's own builder can do.
       test_script: scripts/tests/fixtures/healthcheck/test.sh
+      # One YAML file, which the action hands to Trivy as it is.
+      trivy_ignores: scripts/tests/fixtures/healthcheck/trivyignore.yaml
 
   # A build with `ref`, here the run's own commit: `plan`, the checkout of a given commit and the leg's own id.
   smoke-docker-build-ref:
@@ -179,6 +182,15 @@ jobs:
             and .build == "true" and (.build_args | startswith("BUSYBOX_IMAGE=ghcr.io/containerd/busybox:"))' <<< "$TAGGED"
           jq -e '.latest == "true"' <<< "$GUARD"
 
+  # This repository has no release pull request, so the real `gh` lists the open ones and sets no status.
+  smoke-release-guard:
+    name: release-guard (no release pull request)
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    uses: ./.github/workflows/release-guard.yml
+
   # The one check to require on main. A new job above joins `needs`, or the gate never sees it (test_smoke_gate.py).
   smoke:
     name: smoke
@@ -193,6 +205,7 @@ jobs:
       - smoke-docker-build
       - smoke-docker-build-ref
       - smoke-release-line
+      - smoke-release-guard
     permissions: {}
     runs-on: ubuntu-latest
     steps:

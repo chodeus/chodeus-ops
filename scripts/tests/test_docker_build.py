@@ -41,6 +41,8 @@ exec "$REAL_GIT" "$@"
 """
 NO_SLEEP = '#!/usr/bin/env bash\necho "$1" >> "$TOOLS/sleeps"\n'
 NO_LIMIT = '#!/usr/bin/env bash\necho "$1" >> "$TOOLS/limits"\nshift\nexec "$@"\n'
+# The run that release_version 'auto' reads a release for: a push to the default branch.
+PUSH = {"EVENT": "push", "DEFAULT_BRANCH": "main"}
 
 
 def _step(step, cwd, context=None, **inputs):
@@ -110,6 +112,11 @@ def test_plan_takes_a_ref_with_a_tag_suffix_once_latest_is_given(tmp_path, lates
     code, _, out = _step(PLAN, tmp_path, platforms="linux/amd64", ref=COMMIT, tag_suffix="-full", latest=latest)
     assert code == 0
     assert out["image"] == "ghcr.io/chodeus/example"
+
+
+def test_plan_refuses_auto_for_the_version_of_a_build_with_ref(tmp_path):
+    said = "::error::With ref, release_version must be the version itself: 'auto' reads the tags at the commit of the run, not at ref."
+    assert _step(PLAN, tmp_path, ref=COMMIT, release_version="auto") == (1, said, {})
 
 
 @pytest.mark.parametrize("version,released", [("", []), ("1.2.3", RELEASED)])
@@ -209,6 +216,57 @@ def test_a_build_with_ref_in_a_run_on_a_tag_is_checked_against_no_tag(clone):
     assert got == (0, "", [LATEST], {"built": release, "tagged": "true"})
 
 
+def _versioned(version):
+    """The two release rules for `version`; none for no version."""
+    return [rule.replace("1.2.3", version) for rule in RELEASED] if version else []
+
+
+@pytest.mark.parametrize("annotated", [False, True], ids=["lightweight", "annotated"])
+@pytest.mark.parametrize("names,version", [
+    (["v1.2.3"], "1.2.3"),
+    (["v1.2.3", "v1.10.0", "v1.9.9"], "1.10.0"),
+    (["v1.2.3-rc.1", "v2", "v1.2", "v1.2.3.4", "release/v1.2.3", "1.2.3"], ""),
+    ([], ""),
+])
+def test_auto_takes_the_version_of_the_highest_release_tag_at_the_commit(clone, annotated, names, version):
+    work, _, _, head = clone
+    for name in names:
+        _git(work.parent / "origin", "tag", *(("-a", "-m", "release") if annotated else ()), name, head)
+    got = _decide(work, head, {"SHA": head, **PUSH}, release_version="auto")
+    assert got == (0, f"The release cut from {head}: {version or 'none'}.", [*OF_RUN, SHA_TAG, ON_DEFAULT, *_versioned(version)],
+                   {"built": head, "tagged": "true"})
+
+
+@pytest.mark.parametrize("context,version", [
+    pytest.param({**PUSH, "EVENT": "workflow_dispatch"}, "", id="a dispatch on the default branch"),
+    pytest.param({**PUSH, "REF": "refs/heads/nightly"}, "", id="a push to another branch"),
+    pytest.param({**PUSH, "REF": "refs/heads/nightly", "DEFAULT_BRANCH": "nightly"}, "1.2.3", id="a push to a default branch of another name"),
+])
+def test_auto_reads_a_version_only_in_a_push_to_the_default_branch(clone, context, version):
+    work, _, _, head = clone
+    _git(work.parent / "origin", "tag", "v1.2.3", head)
+    _git(work.parent / "origin", "branch", "nightly", head)
+    got = _decide(work, head, {"SHA": head, **context}, release_version="auto")
+    said = version and f"The release cut from {head}: {version}."
+    assert got == (0, said, [*OF_RUN, SHA_TAG, ON_DEFAULT, *_versioned(version)], {"built": head, "tagged": "true"})
+
+
+def test_auto_gives_no_version_to_the_commit_after_a_release(clone):
+    work, _, released, head = clone
+    _git(work.parent / "origin", "tag", "v1.2.3", released)
+    got = _decide(work, head, {"SHA": head, **PUSH}, release_version="auto")
+    assert got == (0, f"The release cut from {head}: none.", [*OF_RUN, SHA_TAG, ON_DEFAULT], {"built": head, "tagged": "true"})
+
+
+def test_auto_keeps_the_version_of_a_release_that_the_branch_has_moved_past(clone):
+    work, _, released, head = clone
+    _git(work.parent / "origin", "tag", "v1.2.3", released)
+    said = (f"The release cut from {released}: 1.2.3.\n"
+            f"::warning::main has moved on to {head[:7]}, so this build of {released[:7]} skips its branch tag and latest.")
+    got = _decide(work, released, {"SHA": released, **PUSH}, release_version="auto")
+    assert got == (0, said, [SHA_TAG, *RELEASED], {"built": released, "tagged": "true"})
+
+
 @pytest.fixture
 def flaky(tmp_path, monkeypatch):
     """Puts the flaky git, the sleep that does not wait and the timeout that sets no limit in front of the real ones; returns the folder of their files."""
@@ -258,6 +316,17 @@ def test_the_tags_are_asked_for_three_times_before_the_build_stops(clone, flaky,
     assert (out.get("tagged"), (flaky / "sleeps").read_text().split()) == (None if code else "true", sleeps)
 
 
+@pytest.mark.parametrize("drops,code,sleeps", [(2, 0, ["5", "5"]), (3, 1, ["5", "5"])])
+def test_the_tags_at_the_commit_are_asked_for_three_times_before_the_build_stops(clone, flaky, drops, code, sleeps):
+    work, _, _, head = clone
+    _git(work.parent / "origin", "tag", "v1.2.3", head)
+    _git(work, "checkout", "-q", head)
+    _asked(flaky, drops)
+    got, said, out = _step(DECIDE, work, {"REF": "refs/heads/main", "SHA": head, **PUSH}, release_version="auto")
+    assert (got, said) == (code, "::error::Could not read the tags of origin, so nothing is published." if code else f"The release cut from {head}: 1.2.3.")
+    assert (out.get("tagged"), (flaky / "sleeps").read_text().split()) == (None if code else "true", sleeps)
+
+
 def test_a_version_that_is_no_plain_release_is_checked_against_no_tag(clone, flaky):
     work, release, run, _ = clone
     _asked(flaky, 9)
@@ -291,6 +360,11 @@ def test_a_test_script_that_is_no_executable_file_stops_the_leg(tmp_path, given,
         _script(tmp_path, "echo ran", mode)
     said = f"::error::test_script '{given}' is not an executable file in the checkout of this build."
     assert _step(TEST, tmp_path, {"IMAGE": "chodeus-scan:abc"}, test_script=given) == (1, said, {})
+
+
+def test_both_scans_take_the_ignore_files():
+    scans = [step["with"] for step in WORKFLOW["jobs"]["scan"]["steps"] if step.get("uses", "").startswith("aquasecurity/trivy-action@")]
+    assert [scan.get("trivyignores") for scan in scans] == ["${{ inputs.trivy_ignores }}"] * 2
 
 
 def test_every_checkout_takes_the_given_ref():

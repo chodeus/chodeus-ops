@@ -3,6 +3,9 @@ paths:
   .github/workflows/docker-build.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
+  .github/workflows/release-guard.yml:
+    ignore:
+      - 'unexpected key "queue" for "concurrency" section'
   .github/workflows/unraid-plugin-pr-publish.yml:
     ignore:
       - 'unexpected key "queue" for "concurrency" section'
