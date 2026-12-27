@@ -1,4 +1,4 @@
-# Drop into .github/workflows/image-refresh.yml of a Docker repo that publishes `:latest` from main and `:nightly` from nightly.
+# Drop into .github/workflows/image-refresh.yml of a Docker repo that publishes `:latest` from main, its default branch, and `:nightly` from nightly.
 # Daily: dispatches the publish workflow on a tag's branch when that tag's OS packages fall behind, and posts the package changes to Discord.
 
 name: Image refresh
@@ -18,7 +18,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          # A build of the default branch is `:latest`, so a manual run from another branch still refreshes it.
+          # docker-build gives `:latest` to the default branch's build, so this row names that branch, whichever branch a manual run is on.
           - tag: latest
             ref: ${{ github.event.repository.default_branch }}
           - tag: nightly

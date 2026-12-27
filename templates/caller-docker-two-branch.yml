@@ -1,4 +1,4 @@
-# Drop into .github/workflows/docker-publish.yml of a Docker repo that works on `nightly` and releases from `main`, in place of caller-docker.yml and caller-release-please.yml.
+# Drop into .github/workflows/docker-publish.yml of a Docker repo that works on `nightly` and releases from `main`, its default branch, in place of caller-docker.yml and caller-release-please.yml.
 # Every run builds, scans and smoke-tests. A push or a dispatch on main or nightly also pushes the image, as `:main` and `:latest` or as `:nightly`, unless the branch has moved on.
 
 name: Docker build & publish
