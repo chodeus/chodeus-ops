@@ -99,11 +99,11 @@ jobs:
       needs: '{"lint":{"result":"failure","outputs":{}},"build":{"result":"success","outputs":{}}}'
       dry_run: true
 
-  # Both platforms, never pushed, through the HEALTHCHECK gate: exercises the
-  # plan/scan contract and the native arm64 leg on a fixture healthy in seconds.
+  # Both platforms, never pushed, through the HEALTHCHECK gate: exercises plan, scan with the native arm64 leg,
+  # and assemble with the images of both legs, on a fixture healthy in seconds.
   smoke-docker-build:
     name: docker-build (scan + healthcheck, no push)
-    # security-events: the legs' SARIF upload. packages: write is what the build job
+    # security-events: the legs' SARIF upload. packages: write is what the publish job
     # declares; push false skips it, but GitHub checks the grant at startup (run 35833873740 died without it).
     permissions:
       contents: read
@@ -130,7 +130,7 @@ jobs:
   # A build with `ref`, here the run's own commit: `plan`, the checkout of a given commit and the leg's own id.
   smoke-docker-build-ref:
     name: docker-build (a given ref, no push)
-    # As the job above: GitHub checks the grant of the build job at startup.
+    # As the job above: GitHub checks the grant of the publish job at startup.
     permissions:
       contents: read
       packages: write

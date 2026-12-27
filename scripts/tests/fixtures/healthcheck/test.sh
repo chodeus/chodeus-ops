@@ -16,6 +16,12 @@ for left in "${RUNNER_TEMP:-}"/git-credentials-*.config; do
     exit 1
   fi
 done
+# The leg scans the build that carries the labels of `plan`: its revision is the commit of this checkout.
+revision=$(docker inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "${image}")
+if [ "$revision" != "$(git rev-parse HEAD)" ]; then
+  echo "The image names '${revision}' as its commit, and the checkout is at $(git rev-parse HEAD)" >&2
+  exit 1
+fi
 test "$(docker run --rm "${image}" echo ran)" = ran
 docker build --quiet --tag smoke-test-script - <<< "FROM ${image}" > /dev/null
 docker image rm smoke-test-script > /dev/null

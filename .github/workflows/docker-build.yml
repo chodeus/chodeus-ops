@@ -9,7 +9,7 @@ on:
         type: string
         default: ''
       dockerfile_path:
-        description: 'Path to Dockerfile (default: Dockerfile at repo root).'
+        description: 'Path to Dockerfile (default: Dockerfile at repo root). Its RUN steps use the network of the runner itself, where the scan leg holds port 61500 for its own registry.'
         required: false
         type: string
         default: 'Dockerfile'
@@ -24,7 +24,7 @@ on:
         type: string
         default: 'linux/amd64,linux/arm64'
       push:
-        description: 'Push to GHCR. Set false for PR builds.'
+        description: 'Push to GHCR. Set false for PR builds: the image is then built, scanned and assembled inside the run only. In every run, a scan leg whose steps before test_script all pass keeps its image for one day as an artifact of the run.'
         required: false
         type: boolean
         default: true
@@ -69,7 +69,7 @@ on:
         type: string
         default: ''
       ref:
-        description: 'Full commit id to build in place of the commit of the run: the release that latest holds. A branch or tag name is refused, because it can move between the scan and the push. The build gets latest (see that input) and the release_version tags, and no tag from the run (its branch, pr-N, pushed version tag, sha-). The build of the branch then needs latest false.'
+        description: 'Full commit id to build in place of the commit of the run: the release that latest holds. A branch or tag name is refused, because it can move between the checkouts of the jobs. The build gets latest (see that input) and the release_version tags, and no tag from the run (its branch, pr-N, pushed version tag, sha-). The build of the branch then needs latest false.'
         required: false
         type: string
         default: ''
@@ -89,7 +89,7 @@ on:
         type: number
         default: 120
       test_script:
-        description: "A script in the caller's repository, as a path from its root. Each scan leg runs it with the image it scans as the only argument; a run that fails stops the leg, so nothing is pushed. It runs with the runner's own Docker builder, so a `docker build` in it can start FROM that image. Empty: no test."
+        description: "A script in the caller's repository, as a path from its root. Each scan leg runs it with the image it scans as the only argument; a run that fails stops the leg, so nothing is pushed. It runs with the runner's own Docker builder, so a `docker build` in it can start FROM that image. The leg's own registry holds port 61500 of the runner. Empty: no test."
         required: false
         type: string
         default: ''
@@ -104,11 +104,16 @@ on:
     outputs:
       pushed:
         description: "'true' when this run pushed the image. Anything else when it did not: push was false, a build with ref was left with no tag, or the run failed."
-        value: ${{ jobs.build.outputs.pushed }}
+        value: ${{ jobs.publish.outputs.pushed }}
+
+env:
+  # The image in the registry that a job runs for itself (its `services`): a leg's build goes there, and `publish` or `assemble` reads it there.
+  # The port is above the range that Linux gives out by default, which Docker takes its random ports from.
+  SCANNED: localhost:61500/scan
 
 jobs:
-  # Single owner of what this invocation publishes: the image, the normalized platforms, one id per leg
-  # keying its cache scope and SARIF category, the release version, and the labels with their flavor.
+  # Single owner of what this invocation publishes: the image, one leg per platform with the id that keys its cache scope
+  # and SARIF category, an id of the invocation for its artifacts, the release version, and the labels with their flavor.
   plan:
     # contents: the checkout, for the id of the commit that is built and for the tags of origin that 'auto' reads.
     permissions:
@@ -116,9 +121,8 @@ jobs:
     runs-on: ubuntu-latest
     outputs:
       image: ${{ steps.split.outputs.image }}
-      platforms: ${{ steps.split.outputs.platforms }}
       list: ${{ steps.split.outputs.list }}
-      cache_from: ${{ steps.split.outputs.cache_from }}
+      call: ${{ steps.split.outputs.call }}
       version: ${{ steps.version.outputs.version }}
       labels: ${{ steps.labels.outputs.labels }}
     steps:
@@ -150,7 +154,7 @@ jobs:
             auto|true|false) ;;
             *) echo "::error::latest must be 'auto', 'true' or 'false', got '${LATEST}'."; exit 1 ;;
           esac
-          # A name can move between the scan legs and the push, and the push would be of a commit that no leg scanned.
+          # A name can move between the checkouts of the jobs: the platforms of one image would then be of different commits.
           if [ -n "$BUILT_REF" ] && [[ ! "$BUILT_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::ref must be a full commit id, got '${BUILT_REF}'."
             exit 1
@@ -185,14 +189,12 @@ jobs:
             echo "::error::platforms is empty, so nothing would be scanned."
             exit 1
           fi
+          # Two invocations in one run can plan the same ids: the artifacts of each take this id, 16 random hex digits.
+          call=$(od -An -N8 -tx1 /dev/urandom | tr -d ' \n')
           {
             echo "image=ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/${name,,}"
             echo "list=$list"
-            # build publishes exactly this list, so nothing unscanned can ship.
-            echo "platforms=$(jq -r 'map(.platform) | join(",")' <<< "$list")"
-            echo 'cache_from<<EOF'
-            jq -r '.[] | "type=gha,scope=\(.id)"' <<< "$list"
-            echo 'EOF'
+            echo "call=$call"
           } >> "$GITHUB_OUTPUT"
 
       # For the id of the commit that is built. 'auto' also reads origin through it: `git ls-remote` gets its remote and its token.
@@ -275,8 +277,8 @@ jobs:
             type=raw,value=latest,enable=${{ inputs.ref != '' || inputs.latest == 'true' }}
             type=semver,pattern={{version}},value=${{ steps.version.outputs.version }},enable=${{ steps.version.outputs.version != '' }}
 
-  # Build and scan every published platform locally, with no push, so findings
-  # land BEFORE anything reaches GHCR. The push only runs if every leg passes.
+  # Each leg builds one platform once, into a registry of its own: what it scans, starts and tests is that image. `publish`
+  # takes the leg's registry as it is, and only when every leg has passed: findings land BEFORE anything reaches GHCR.
   scan:
     name: scan (${{ matrix.platform }})
     needs: plan
@@ -290,6 +292,12 @@ jobs:
       fail-fast: false
       matrix:
         include: ${{ fromJSON(needs.plan.outputs.list) }}
+    # Also the registry of `publish` and `assemble`, through this anchor.
+    services: &registry
+      registry:
+        image: ghcr.io/distribution/distribution:3.1.5@sha256:93f96e7500eb57652d2c7cdeb70dd7616c50ba8ddac1d07776862217a976a3cc
+        ports:
+          - 61500:5000
     env:
       # Trivy assumes linux/amd64 unless told, and aborts on an image without it.
       TRIVY_PLATFORM: ${{ matrix.platform }}
@@ -307,22 +315,47 @@ jobs:
 
       - name: Set up Buildx
         uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
+        with:
+          # The builder runs in a container: on the runner's network it reaches the leg's registry at localhost.
+          driver-opts: network=host
 
+      # The one build of this platform, as it is published: by digest into the leg's registry, with the labels and the attestations.
       - name: Build image for scanning
+        id: build
         uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
         with:
           context: ${{ inputs.build_context }}
           file: ${{ inputs.dockerfile_path }}
-          # One platform per leg: a multi-arch manifest cannot be loaded.
+          # One platform per leg: the leg starts and tests the image on a runner of that platform, or under QEMU.
           platforms: ${{ matrix.platform }}
-          load: true
-          push: false
-          tags: chodeus-scan:${{ github.sha }}
+          outputs: type=image,name=${{ env.SCANNED }},push-by-digest=true,name-canonical=true,push=true
+          labels: ${{ needs.plan.outputs.labels }}
           target: ${{ inputs.target }}
           build-args: ${{ inputs.build_args }}
+          provenance: true
+          # The SBOM takes a scan of its own in the build, so a run that pushes nothing makes none.
+          sbom: ${{ inputs.push }}
           # Per-platform scope: legs sharing one scope overwrite each other's cache.
           cache-from: type=gha,scope=${{ matrix.id }}
           cache-to: type=gha,mode=max,scope=${{ matrix.id }}
+
+      # The steps below scan, start and test the image of the platform alone, as a loaded build gave it: a `docker build` FROM a
+      # name that holds the build's index finds no image where the runner emulates the platform.
+      - name: Pull the image that was built
+        id: pull
+        env:
+          DIGEST: ${{ steps.build.outputs.digest }}
+          PLATFORM: ${{ matrix.platform }}
+          IMAGE: chodeus-scan:${{ github.sha }}
+        run: |
+          set -euo pipefail
+          # The digest of the build names an index: the image, and its attestations. An empty or malformed digest stops here.
+          index=$(docker buildx imagetools inspect --raw "${SCANNED}@${DIGEST}")
+          # For the log: the manifests of the build, which `publish` copies as they are.
+          jq . <<< "$index"
+          image=$(jq -er '.manifests[] | select(.annotations["vnd.docker.reference.type"] != "attestation-manifest") | .digest' <<< "$index")
+          docker pull --quiet --platform "$PLATFORM" "${SCANNED}@${image}"
+          docker tag "${SCANNED}@${image}" "$IMAGE"
 
       # The image's own HEALTHCHECK is the runtime gate: a build that scans clean
       # but never comes up must not reach GHCR either.
@@ -428,6 +461,32 @@ jobs:
           # Per leg, target included: a repeated category in one run fails the upload.
           category: trivy-image-${{ matrix.id }}
 
+      # Before test_script, which runs the caller's code on the runner itself: the leg's registry has left the job by then.
+      - name: Save the leg's registry
+        id: save
+        env:
+          REGISTRY: ${{ job.services.registry.id }}
+          TO: ${{ runner.temp }}/scanned
+          LEG: ${{ matrix.id }}
+          DIGEST: ${{ steps.build.outputs.digest }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$TO"
+          # The name of the file ends with the digest of the leg's build: `publish` writes the image of that digest.
+          docker cp "${REGISTRY}:/var/lib/registry/." - > "${TO}/${LEG}.${DIGEST#sha256:}.tar"
+
+      - name: Upload the leg's registry
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: scanned-${{ needs.plan.outputs.call }}-${{ strategy.job-index }}
+          path: ${{ runner.temp }}/scanned
+          if-no-files-found: error
+          retention-days: 1
+          # The layers in it are compressed already.
+          compression-level: 0
+          # A leg that is run again gives its files again.
+          overwrite: true
+
       # Last in the leg, so a failed test leaves the scan's report and upload as they are.
       - name: Test the image (test_script)
         id: test
@@ -436,7 +495,7 @@ jobs:
         env:
           SCRIPT: ${{ inputs.test_script }}
           IMAGE: chodeus-scan:${{ github.sha }}
-          # The runner's own builder, which sees the loaded image. The one that Buildx set up cannot.
+          # The runner's own builder, which sees the image that the leg pulled. The one that Buildx set up cannot.
           BUILDX_BUILDER: default
         run: |
           set -euo pipefail
@@ -449,7 +508,9 @@ jobs:
           rm -f "${RUNNER_TEMP}"/git-credentials-*.config
           "$script" "$IMAGE"
 
-  build:
+  # Builds nothing and runs no code of the caller: it loads the legs' registries into one of its own and writes their images
+  # to GHCR under the tags, by the digests that the legs' builds gave.
+  publish:
     needs: [plan, scan]
     # Only exists when actually publishing, so a verification run never holds a
     # token with packages: write. Every platform is already built in scan.
@@ -465,10 +526,17 @@ jobs:
       packages: write
     runs-on: ubuntu-latest
     outputs:
-      digest: ${{ steps.build.outputs.digest }}
-      tags: ${{ steps.meta.outputs.tags }}
-      pushed: ${{ steps.build.outcome == 'success' }}
+      pushed: ${{ steps.publish.outcome == 'success' }}
+    services: *registry
     steps:
+      - &take
+        name: Download the legs' registries
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: scanned-${{ needs.plan.outputs.call }}-*
+          merge-multiple: true
+          path: ${{ runner.temp }}/scanned
+
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -483,7 +551,7 @@ jobs:
           username: ${{ github.actor }}
           password: ${{ secrets.GITHUB_TOKEN }}
 
-      # Inside the publish queue that the builds with `ref` share, and before this job builds:
+      # Inside the publish queue that the builds with `ref` share, and before this job writes:
       # none of them moves latest between this answer and this build's push.
       - name: Ask the guard whether this build may move latest
         id: guard
@@ -592,12 +660,6 @@ jobs:
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
 
-      - name: Set up QEMU
-        uses: docker/setup-qemu-action@99012661954931238ded8c8b007157a8430204e1 # v4.4.0
-
-      - name: Set up Buildx
-        uses: docker/setup-buildx-action@f87e5991a6d7451dcb8d9637bfbc97413f497069 # v4.4.1
-
       - name: Compute tags
         id: meta
         if: ${{ steps.decide.outputs.tagged == 'true' }}
@@ -609,20 +671,67 @@ jobs:
           flavor: *flavor
           tags: ${{ steps.decide.outputs.rules }}
 
-      - name: Build & push
-        id: build
+      - name: Write the images that were scanned
+        id: publish
         if: ${{ steps.decide.outputs.tagged == 'true' }}
-        uses: docker/build-push-action@c3c9e263c25d99ce0380d002d59b67737d91b0dc # v7.4.0
-        with:
-          context: ${{ inputs.build_context }}
-          file: ${{ inputs.dockerfile_path }}
-          platforms: ${{ needs.plan.outputs.platforms }}
-          push: ${{ inputs.push }}
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ needs.plan.outputs.labels }}
-          target: ${{ inputs.target }}
-          build-args: ${{ inputs.build_args }}
-          provenance: true
-          sbom: true
-          # The scan legs wrote one scope per platform; this build only reads them.
-          cache-from: ${{ needs.plan.outputs.cache_from }}
+        env:
+          REGISTRY: ${{ job.services.registry.id }}
+          FROM: ${{ runner.temp }}/scanned
+          LEGS: ${{ needs.plan.outputs.list }}
+          TAGS: ${{ steps.meta.outputs.tags }}
+        run: &write |
+          set -euo pipefail
+          shopt -s nullglob
+          # A leg's file is the storage of its registry, and its name ends with the digest of the leg's build:
+          # this job's registry serves what is put in its own.
+          sources=()
+          for file in "$FROM"/*.tar; do
+            docker cp - "${REGISTRY}:/var/lib/registry" < "$file"
+            digest="${file%.tar}"
+            sources+=("${SCANNED}@sha256:${digest##*.}")
+            rm -f "$file"
+          done
+          legs=$(jq length <<< "$LEGS")
+          if [ "${#sources[@]}" != "$legs" ]; then
+            echo "::error::Platforms scanned: ${legs}. Files of their images found: ${#sources[@]}. Nothing is written. The files are kept for one day: run all jobs again."
+            exit 1
+          fi
+          names=()
+          while read -r tag; do
+            [ -z "$tag" ] || names+=(--tag "$tag")
+          done <<< "$TAGS"
+          if [ "${#names[@]}" -eq 0 ]; then
+            echo "::error::This build takes a tag and was given none, so nothing is written. A release_version that is not semver gives no tag."
+            exit 1
+          fi
+          # Within 15 minutes, tried three times: a registry that drops a connection takes the next one.
+          for try in 1 2 3; do
+            if timeout 900 docker buildx imagetools create "${names[@]}" "${sources[@]}"; then break; fi
+            if [ "$try" -eq 3 ]; then
+              echo "::error::The images were not written in three tries, so the tags of this build may be incomplete. Run the job again."
+              exit 1
+            fi
+            sleep 10
+          done
+          # For the log: the manifests that were written, which are those that the legs' logs name.
+          timeout 60 docker buildx imagetools inspect "${names[1]}" || echo "::warning::Could not read ${names[1]} back. It was written."
+
+  # A run that pushes nothing: the legs' images are assembled by the download step and the script of `publish`, in the job's
+  # own registry and with no token for GHCR. The other steps of `publish` run only in a run that pushes.
+  assemble:
+    needs: [plan, scan]
+    if: ${{ !inputs.push }}
+    permissions: {}
+    runs-on: ubuntu-latest
+    services: *registry
+    steps:
+      - *take
+
+      - name: Assemble the images that were scanned
+        env:
+          REGISTRY: ${{ job.services.registry.id }}
+          FROM: ${{ runner.temp }}/scanned
+          LEGS: ${{ needs.plan.outputs.list }}
+          # A tag in the job's own registry, beside the legs' images.
+          TAGS: ${{ env.SCANNED }}:assembled
+        run: *write
