@@ -55,7 +55,8 @@ def _step(step, cwd, context=None, **inputs):
         env[name] = str(inputs.get(named[1], INPUTS[named[1]]["default"])) if named else context.get(name, "" if "${{" in value else value)
     out = cwd / "github-output"
     out.write_text("")
-    done = subprocess.run(["bash", "-c", step["run"]], cwd=cwd, env={**os.environ, **GIT_ENV, **RUNNER, **env, "GITHUB_OUTPUT": str(out)},
+    paths = {"GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(cwd / "runner-temp")}
+    done = subprocess.run(["bash", "-c", step["run"]], cwd=cwd, env={**os.environ, **GIT_ENV, **RUNNER, **env, **paths},
                           capture_output=True, text=True, check=False)
     return done.returncode, done.stdout.strip(), _written(out)
 
@@ -360,6 +361,15 @@ def test_a_test_script_that_is_no_executable_file_stops_the_leg(tmp_path, given,
         _script(tmp_path, "echo ran", mode)
     said = f"::error::test_script '{given}' is not an executable file in the checkout of this build."
     assert _step(TEST, tmp_path, {"IMAGE": "chodeus-scan:abc"}, test_script=given) == (1, said, {})
+
+
+def test_the_test_script_finds_no_token_file_that_an_earlier_step_left(tmp_path):
+    temp = tmp_path / "runner-temp"
+    temp.mkdir()
+    for name in ("git-credentials-0a1b.config", "kept.txt"):
+        (temp / name).write_text("")
+    _script(tmp_path, 'ls "$RUNNER_TEMP"')
+    assert _step(TEST, tmp_path, {"IMAGE": "chodeus-scan:abc"}, test_script="tests/check.sh") == (0, "kept.txt", {})
 
 
 def test_both_scans_take_the_ignore_files():

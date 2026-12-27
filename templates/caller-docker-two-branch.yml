@@ -1,0 +1,83 @@
+# Drop into .github/workflows/docker-publish.yml of a Docker repo that works on `nightly` and releases from `main`, its default branch, in place of caller-docker.yml and caller-release-please.yml.
+# Every run builds, scans and smoke-tests. A push or a dispatch on main or nightly also pushes the image, as `:main` and `:latest` or as `:nightly`, unless the branch has moved on.
+
+name: Docker build & publish
+
+on:
+  push:
+    branches: [main, nightly]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  # A PR's runs share a group, so a new push cancels the one before. Every other run has a group of its own:
+  # a cancelled run of a release commit would leave that release without its version tags.
+  group: docker-build-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
+jobs:
+  # On a push to main: opens or updates release-please's release PR, and cuts the release once that PR is merged. Requires what caller-release-please.yml
+  # lists, with "always-update": true in release-please-config.json, so that an update that lands on main between releases does not leave that PR behind.
+  release:
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    # What release-please.yml's job declares; GitHub checks it at startup, even on the runs that skip this job.
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    uses: chodeus/chodeus-ops/.github/workflows/release-please.yml@9c57aa80a13e0b7aeb0ba159b4f5f98d8afa52c4 # main
+    secrets:
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+  # On a push: sets the release-guard status on each open release PR, red while nightly holds commits that main lacks.
+  # Never make that status a required check: only a release PR gets it.
+  release-guard:
+    needs: release
+    # Keep the status function: release is skipped off main, which would skip this job too.
+    if: ${{ !cancelled() && github.event_name == 'push' }}
+    # What release-guard.yml's job declares.
+    permissions:
+      contents: read
+      pull-requests: read
+      statuses: write
+    uses: chodeus/chodeus-ops/.github/workflows/release-guard.yml@9c57aa80a13e0b7aeb0ba159b4f5f98d8afa52c4 # main
+
+  build:
+    # After release: on the push that a release is cut from, its tag must exist before the build reads the tags.
+    needs: release
+    # Keep the status function: release is skipped on all but pushes to main, and a failed one must not hold back the image.
+    if: ${{ !cancelled() }}
+    # The union of what docker-build's jobs declare; GitHub checks it at startup,
+    # even for the push job a PR run skips.
+    permissions:
+      contents: read
+      packages: write
+      security-events: write
+    uses: chodeus/chodeus-ops/.github/workflows/docker-build.yml@9c57aa80a13e0b7aeb0ba159b4f5f98d8afa52c4 # main
+    with:
+      # Only a run on main or nightly pushes. A dispatch on any other branch builds, scans and smoke-tests, and pushes nothing.
+      push: ${{ github.ref == 'refs/heads/main' || github.ref == 'refs/heads/nightly' }}
+      # Wait for the image's own HEALTHCHECK on every platform before pushing.
+      smoke_healthcheck: true
+      # The run of the push to main that a release is cut from also pushes that release's version tags. No other run gets a version.
+      release_version: auto
+
+  notify-failure:
+    needs: [release, release-guard, build]
+    permissions: {}
+    if: ${{ failure() && github.event_name != 'pull_request' }}
+    uses: chodeus/chodeus-ops/.github/workflows/notify-discord.yml@9c57aa80a13e0b7aeb0ba159b4f5f98d8afa52c4 # main
+    with:
+      event_type: build
+      status: failure
+      # In place of the default title and text, which say that the build failed whichever job did.
+      title: "❌ ${{ github.workflow }} failed: ${{ github.ref_name }}"
+      description: "A job failed; the names are below. If this commit is a release, only a run of this commit publishes its version tags: re-run all jobs."
+      # Names the jobs that failed.
+      needs: ${{ toJSON(needs) }}
+      commit_sha: ${{ github.sha }}
+    secrets:
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
