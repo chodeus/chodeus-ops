@@ -214,6 +214,8 @@ jobs:
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ inputs.ref }}
+          # test_script runs the caller's code in this job: the checkout leaves it no token to read.
+          persist-credentials: false
 
       - name: Set up QEMU
         if: ${{ matrix.qemu }}
