@@ -1,4 +1,5 @@
-"""docker-build.yml: its `plan` and `Decide the tags` steps run in bash with the environment the workflow gives them, and checks of how its jobs are wired."""
+"""docker-build.yml: steps of its jobs run in bash with the environment the workflow gives them, and checks of how its jobs are wired."""
+import fnmatch
 import hashlib
 import json
 import os
@@ -10,7 +11,7 @@ from pathlib import Path
 import pytest
 import yaml
 
-from test_release_line import GIT_ENV, A, _act, _answer, _commit, _git, _written
+from test_release_line import GIT_ENV, A, B, C, _act, _answer, _commit, _git, _written
 from test_release_line_guard import GUARD, IMAGE, _built_from
 
 TEXT = (Path(__file__).resolve().parents[2] / ".github/workflows/docker-build.yml").read_text()
@@ -18,13 +19,21 @@ WORKFLOW = yaml.safe_load(TEXT)
 # PyYAML reads the key `on` as True.
 INPUTS = WORKFLOW[True]["workflow_call"]["inputs"]
 PLAN, BUILT, VERSION, LABELS = (next(step for step in WORKFLOW["jobs"]["plan"]["steps"] if step.get("id") == name) for name in ("split", "commit", "version", "labels"))
-BUILD = {step.get("id"): step for step in WORKFLOW["jobs"]["build"]["steps"]}
-DECIDE = BUILD["decide"]
-TEST = next(step for step in WORKFLOW["jobs"]["scan"]["steps"] if step.get("id") == "test")
+SCAN, PUBLISH, ASSEMBLE = ({step.get("id") or step["name"]: step for step in WORKFLOW["jobs"][job]["steps"]} for job in ("scan", "publish", "assemble"))
+PULL, SAVE, TEST, DECIDE, WRITE = SCAN["pull"], SCAN["save"], SCAN["test"], PUBLISH["decide"], PUBLISH["publish"]
+# The image in a job's own registry.
+SCANNED = WORKFLOW["env"]["SCANNED"]
 RUNNER = {"GITHUB_REPOSITORY": "Chodeus/Example", "GITHUB_REPOSITORY_OWNER": "Chodeus"}
 # The hash in a leg's id, which every caller's cache scope and scan category carry.
 SUM = hashlib.sha256(b"Example\0\0").hexdigest()[:8]
 COMMIT = "0123456789abcdef0123456789abcdef01234567"
+TAG = "ghcr.io/chodeus/example:main"
+# The index that BuildKit pushes for one platform: the image (B), then its attestations (C), which name the image.
+INDEX = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+json", "manifests": [
+    {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": B[1:], "size": 1783, "platform": {"architecture": "arm64", "os": "linux"}},
+    {"mediaType": "application/vnd.oci.image.manifest.v1+json", "digest": C[1:], "size": 566, "platform": {"architecture": "unknown", "os": "unknown"},
+     "annotations": {"vnd.docker.reference.digest": B[1:], "vnd.docker.reference.type": "attestation-manifest"}},
+]}
 # What `plan` hands a build beside the version: labels, which the action never leaves empty.
 HANDED = {"LABELS": f"org.opencontainers.image.revision={COMMIT}"}
 OF_RUN = ["type=ref,event=branch", "type=ref,event=pr", "type=semver,pattern={{version}}", "type=semver,pattern={{major}}.{{minor}}"]
@@ -44,6 +53,21 @@ exec "$REAL_GIT" "$@"
 """
 NO_SLEEP = '#!/usr/bin/env bash\necho "$1" >> "$TOOLS/sleeps"\n'
 NO_LIMIT = '#!/usr/bin/env bash\necho "$1" >> "$TOOLS/limits"\nshift\nexec "$@"\n'
+# A docker that writes each call down. `cp` gives a storage that names its container and keeps what it is given. It reads only
+# the references in `docker.held`, gives `docker.index` as the raw form of any, drops its first `docker.drops` writes, and pulls nothing once `docker.no-pull` is there.
+FAKE_DOCKER = """#!/usr/bin/env bash
+echo "$*" >> "$TOOLS/docker.calls"
+case "$*" in
+  "cp - "*) cat >> "$TOOLS/docker.loaded" ;;
+  "cp "*" -") echo "the storage of ${2%%:*}" ;;
+  "buildx imagetools inspect --raw "*) cat "$TOOLS/docker.index" ;;
+  "buildx imagetools inspect "*) grep -qxF "$4" "$TOOLS/docker.held" || { echo "ERROR: $4: not found" >&2; exit 1; } ;;
+  "buildx imagetools create "*)
+    echo create >> "$TOOLS/docker.creates"
+    [ "$(wc -l < "$TOOLS/docker.creates")" -gt "$(cat "$TOOLS/docker.drops")" ] || { echo "ERROR: connection reset by peer" >&2; exit 1; } ;;
+  "pull "*) [ ! -e "$TOOLS/docker.no-pull" ] || { echo "Error response from daemon: manifest unknown" >&2; exit 1; } ;;
+esac
+"""
 # The run that release_version 'auto' reads a release for: a push to the default branch.
 PUSH = {"EVENT": "push", "DEFAULT_BRANCH": "main"}
 
@@ -59,7 +83,7 @@ def _step(step, cwd, context=None, **inputs):
     out = cwd / "github-output"
     out.write_text("")
     paths = {"GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(cwd / "runner-temp")}
-    done = subprocess.run(["bash", "-c", step["run"]], cwd=cwd, env={**os.environ, **GIT_ENV, **RUNNER, **env, **paths},
+    done = subprocess.run(["bash", "-c", step["run"]], cwd=cwd, env={**os.environ, **GIT_ENV, **RUNNER, **WORKFLOW["env"], **env, **paths},
                           capture_output=True, text=True, check=False)
     return done.returncode, done.stdout.strip(), _written(out)
 
@@ -75,7 +99,7 @@ def clone(tmp_path):
 def _worked(text, known):
     """`text` with each `${{ }}` worked out by GitHub's rules for the operators of this workflow, but strings compared with their case: a name is its value in `known`, or empty."""
     def one(found):
-        code = re.sub(r"'[^']*'|[a-z_]+(?:\.[a-z_]+)+", lambda part: part[0] if part[0][0] == "'" else repr(known.get(part[0], "")), found[1])
+        code = re.sub(r"'[^']*'|[a-z_]+(?:\.[a-z_-]+)+", lambda part: part[0] if part[0][0] == "'" else repr(known.get(part[0], "")), found[1])
         value = eval(code.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}, "format": lambda form, *given: form.format(*given)})
         return {True: "true", False: "false"}.get(value, value)
     return re.sub(r"\$\{\{(.+?)\}\}", one, text)
@@ -96,7 +120,6 @@ def test_plan_keeps_the_ids_of_a_build_of_the_branch(tmp_path):
     code, _, out = _step(PLAN, tmp_path, platforms="linux/amd64")
     assert code == 0
     assert [leg["id"] for leg in json.loads(out["list"])] == [f"example-final-{SUM}-linux-amd64"]
-    assert out["cache_from"] == f"type=gha,scope=example-final-{SUM}-linux-amd64"
     assert out["image"] == "ghcr.io/chodeus/example"
 
 
@@ -104,7 +127,6 @@ def test_plan_gives_a_build_with_ref_ids_of_its_own(tmp_path):
     code, _, out = _step(PLAN, tmp_path, platforms="linux/amd64", ref=COMMIT)
     assert code == 0
     assert [leg["id"] for leg in json.loads(out["list"])] == [f"example-final-{SUM}-ref-linux-amd64"]
-    assert out["cache_from"] == f"type=gha,scope=example-final-{SUM}-ref-linux-amd64"
 
 
 @pytest.mark.parametrize("name", ["main", "v1.2.3", COMMIT[:7], COMMIT.upper()])
@@ -135,7 +157,7 @@ def test_plan_refuses_auto_for_the_version_of_a_build_with_ref(tmp_path):
 
 @pytest.mark.parametrize("suffix,flavor", [("", "latest=false"), ("-full", "latest=false,suffix=-full,onlatest=true")])
 def test_the_labels_and_the_tags_take_a_flavor_that_keeps_latest_off_and_carries_the_suffix(suffix, flavor):
-    assert [_worked(step["with"]["flavor"], {"inputs.tag_suffix": suffix}) for step in (LABELS, BUILD["meta"])] == [flavor, flavor]
+    assert [_worked(step["with"]["flavor"], {"inputs.tag_suffix": suffix}) for step in (LABELS, PUBLISH["meta"])] == [flavor, flavor]
 
 
 @pytest.mark.parametrize("version,asked,released", [("", "", []), ("", "auto", []), ("1.2.3", "1.2.3", RELEASED), ("1.2.3", "auto", RELEASED)])
@@ -416,21 +438,21 @@ def test_both_scans_take_the_ignore_files():
 def test_every_checkout_takes_the_given_ref():
     steps = [(name, step) for name, job in WORKFLOW["jobs"].items() for step in job.get("steps", [])]
     given = [(name, step.get("with", {}).get("ref")) for name, step in steps if step.get("uses", "").startswith("actions/checkout@")]
-    assert given == [("plan", "${{ inputs.ref }}"), ("scan", "${{ inputs.ref }}"), ("build", "${{ inputs.ref }}")]
+    assert given == [("plan", "${{ inputs.ref }}"), ("scan", "${{ inputs.ref }}"), ("publish", "${{ inputs.ref }}")]
 
 
-def test_the_build_job_reads_the_outputs_that_the_step_gives(clone):
+def test_the_publish_job_reads_the_outputs_that_the_step_gives(clone):
     work, _, _, head = clone
     _git(work, "checkout", "-q", head)
     _, _, out = _step(DECIDE, work, {**HANDED, "REF": "refs/heads/main", "SHA": head})
     assert set(re.findall(r"steps\.decide\.outputs\.(\w+)", TEXT)) == set(out)
 
 
-def test_the_build_job_takes_the_version_and_the_labels_from_plan():
+def test_the_jobs_take_the_version_and_the_labels_from_plan():
     # The input itself can be the word 'auto', which names no version: the step only holds the version of `plan` against it.
     handed = {"RELEASE_VERSION": "${{ needs.plan.outputs.version }}", "ASKED_VERSION": "${{ inputs.release_version }}", "LABELS": "${{ needs.plan.outputs.labels }}"}
     assert {name: DECIDE["env"][name] for name in handed} == handed
-    assert BUILD["build"]["with"]["labels"] == "${{ needs.plan.outputs.labels }}"
+    assert SCAN["build"]["with"]["labels"] == "${{ needs.plan.outputs.labels }}"
 
 
 def test_plan_reads_the_commit_that_is_built_from_a_checkout_that_every_run_makes(clone, tmp_path):
@@ -478,3 +500,145 @@ def test_the_labels_name_the_commit_of_the_checkout_and_take_the_rules_of_the_ru
     asked = {name: _worked(value, {**known, "steps.commit.outputs.built": built, "github.sha": "f" * 40}) for name, value in LABELS["with"].items()}
     on = [rule.removesuffix(",enable=true") for rule in asked["tags"].splitlines() if not rule.endswith(",enable=false")]
     assert (on, asked["labels"]) == (rules, f"org.opencontainers.image.revision={built}")
+
+
+@pytest.fixture
+def docker(flaky):
+    """Puts the stand-in docker in front too, with nothing held and no write dropped; returns the folder of its files."""
+    (flaky / "docker").write_text(FAKE_DOCKER)
+    (flaky / "docker").chmod(0o755)
+    for name, text in (("docker.calls", ""), ("docker.loaded", ""), ("docker.creates", ""), ("docker.held", ""), ("docker.drops", "0")):
+        (flaky / name).write_text(text)
+    _asked(flaky, 0)
+    return flaky
+
+
+def _pull(docker, cwd, manifests=INDEX["manifests"]):
+    """`Pull the image that was built` for a build that gave A, whose index holds `manifests`: its code, what it printed after the index, its docker calls after its read of the index."""
+    logged = json.dumps({**INDEX, "manifests": manifests}, indent=2)
+    (docker / "docker.index").write_text(logged)
+    code, said, out = _step(PULL, cwd, {"DIGEST": A[1:], "PLATFORM": "linux/arm64", "IMAGE": "chodeus-scan:abc"})
+    read, *calls = (docker / "docker.calls").read_text().splitlines()
+    # The leg reads the index of its build once, and its log shows that index.
+    assert (out, read, said[:len(logged)]) == ({}, f"buildx imagetools inspect --raw {SCANNED}{A}", logged)
+    return code, said[len(logged):].strip(), calls
+
+
+def test_a_leg_pulls_and_names_the_image_of_its_platform_in_the_build(docker, tmp_path):
+    assert _pull(docker, tmp_path) == (0, "", [f"pull --quiet --platform linux/arm64 {SCANNED}{B}", f"tag {SCANNED}{B} chodeus-scan:abc"])
+
+
+def test_a_pull_that_fails_stops_the_leg_before_it_names_an_image(docker, tmp_path):
+    (docker / "docker.no-pull").write_text("")
+    assert _pull(docker, tmp_path) == (1, "", [f"pull --quiet --platform linux/arm64 {SCANNED}{B}"])
+
+
+def test_a_build_that_holds_no_image_stops_the_leg_before_it_pulls(docker, tmp_path):
+    code, said, calls = _pull(docker, tmp_path, INDEX["manifests"][1:])
+    assert code and (said, calls) == ("", [])
+
+
+def _write(docker, cwd, digests, tags=(TAG,), held=None, legs=None):
+    """Each leg saves its registry for a build that gave one of `digests`, then `Write the images that were scanned` runs on those files: its code, words, docker calls."""
+    for leg, digest in enumerate(digests):
+        saved = {"REGISTRY": f"leg-{leg}", "TO": str(cwd / "scanned"), "LEG": f"my.app-linux-arch{leg}", "DIGEST": digest}
+        assert _step(SAVE, cwd, saved) == (0, "", {})
+    (docker / "docker.calls").write_text("")
+    # The registry holds the tags that the step writes, for its last read.
+    (docker / "docker.held").write_text("\n".join(tags if held is None else held) + "\n")
+    context = {"REGISTRY": "registry-id", "FROM": str(cwd / "scanned"), "LEGS": json.dumps([{}] * (legs or len(digests))), "TAGS": "\n".join(tags)}
+    code, said, out = _step(WRITE, cwd, context)
+    assert out == {}
+    return code, said, (docker / "docker.calls").read_text().splitlines()
+
+
+def test_the_images_are_written_under_the_tags_by_the_digests_in_the_names_of_the_legs_files(docker, tmp_path):
+    tags = [TAG, "ghcr.io/chodeus/example:sha-0123456"]
+    create = f"buildx imagetools create --tag {tags[0]} --tag {tags[1]} {SCANNED}{A} {SCANNED}{B}"
+    calls = ["cp - registry-id:/var/lib/registry"] * 2 + [create, f"buildx imagetools inspect {tags[0]}"]
+    assert _write(docker, tmp_path, [A[1:], B[1:]], tags) == (0, "", calls)
+    # Each leg's storage went into the registry of the job, and its file is gone.
+    assert ((docker / "docker.loaded").read_text(), list((tmp_path / "scanned").iterdir())) == ("the storage of leg-0\nthe storage of leg-1\n", [])
+
+
+@pytest.mark.parametrize("digests,tags,said", [
+    ([A[1:]], [TAG], "Platforms scanned: 2. Files of their images found: 1. Nothing is written. The files are kept for one day: run all jobs again."),
+    ([], [TAG], "Platforms scanned: 2. Files of their images found: 0. Nothing is written. The files are kept for one day: run all jobs again."),
+    ([A[1:], B[1:], C[1:]], [TAG], "Platforms scanned: 2. Files of their images found: 3. Nothing is written. The files are kept for one day: run all jobs again."),
+    ([A[1:], B[1:]], [], "This build takes a tag and was given none, so nothing is written. A release_version that is not semver gives no tag."),
+], ids=["a leg whose file is not there", "no file at all", "a file too many", "no tag"])
+def test_a_build_that_is_not_whole_stops_the_write(docker, tmp_path, digests, tags, said):
+    code, last, calls = _write(docker, tmp_path, digests, tags, legs=2)
+    assert (code, last) == (1, f"::error::{said}")
+    assert not [call for call in calls if " create " in call]
+
+
+@pytest.mark.parametrize("drops,code,sleeps", [(0, 0, []), (2, 0, ["10", "10"]), (3, 1, ["10", "10"])])
+def test_the_write_is_tried_three_times_before_the_job_stops(docker, tmp_path, drops, code, sleeps):
+    (docker / "docker.drops").write_text(str(drops))
+    failed = "::error::The images were not written in three tries, so the tags of this build may be incomplete. Run the job again."
+    assert _write(docker, tmp_path, [A[1:]])[:2] == (code, failed if code else "")
+    # A write that passed is read back within a minute.
+    assert ((docker / "sleeps").read_text().split(), (docker / "limits").read_text().split()) == (sleeps, ["900"] * min(drops + 1, 3) + ["60"] * (not code))
+
+
+def test_an_image_that_cannot_be_read_back_was_still_written(docker, tmp_path):
+    assert _write(docker, tmp_path, [A[1:]], held=[])[:2] == (0, f"::warning::Could not read {TAG} back. It was written.")
+
+
+def test_a_build_counts_as_pushed_only_when_its_write_ran_and_passed():
+    pushed = WORKFLOW["jobs"]["publish"]["outputs"]["pushed"]
+    assert [_worked(pushed, {"steps.publish.outcome": outcome}) for outcome in ("success", "failure", "skipped")] == ["true", "false", "false"]
+    # A build that `Decide the tags` leaves with no tag computes none and skips the write.
+    assert (PUBLISH["meta"]["if"], WRITE["if"]) == ("${{ steps.decide.outputs.tagged == 'true' }}",) * 2
+
+
+def test_a_run_that_pushes_nothing_assembles_the_images_with_the_script_of_publish_and_no_token(docker, tmp_path):
+    publish, assemble = WORKFLOW["jobs"]["publish"], WORKFLOW["jobs"]["assemble"]
+    assert (publish["if"], assemble["if"], assemble["permissions"]) == ("${{ inputs.push }}", "${{ !inputs.push }}", {})
+    put = ASSEMBLE["Assemble the images that were scanned"]
+    assert (assemble["steps"][0], put["run"]) == (publish["steps"][0], WRITE["run"])
+    assert put["env"] == {**WRITE["env"], "TAGS": "${{ env.SCANNED }}:assembled"}
+    assert _write(docker, tmp_path, [A[1:]], [f"{SCANNED}:assembled"])[2][1] == f"buildx imagetools create --tag {SCANNED}:assembled {SCANNED}{A}"
+
+
+def test_publish_takes_the_files_of_the_legs_of_its_own_invocation_only(tmp_path):
+    upload, download = SCAN["Upload the leg's registry"]["with"], PUBLISH["Download the legs' registries"]["with"]
+    # Two invocations that plan the same ids, as two in one run can.
+    calls = [_step(PLAN, tmp_path, platforms="linux/amd64")[2]["call"] for _ in range(2)]
+    assert len(set(calls)) == 2 and all(re.fullmatch("[0-9a-f]{16}", call) for call in calls)
+    # The artifacts of the first and the eighth leg of each, and what the pattern of each takes of them.
+    names = {(leg, call): _worked(upload["name"], {"strategy.job-index": leg, "needs.plan.outputs.call": call}) for leg in "07" for call in calls}
+    taken = {call: [pair for pair, name in names.items() if fnmatch.fnmatchcase(name, _worked(download["pattern"], {"needs.plan.outputs.call": call}))] for call in calls}
+    assert taken == {call: [("0", call), ("7", call)] for call in calls}
+    # A leg that is run again replaces its artifact, a leg with no file stops, and the artifact is kept for the day that the words name.
+    assert {name: upload[name] for name in ("overwrite", "if-no-files-found", "retention-days")} == {"overwrite": True, "if-no-files-found": "error", "retention-days": 1}
+    assert "for one day" in INPUTS["push"]["description"] and "kept for one day" in WRITE["run"]
+    # The folder that a leg saves in is the one that it uploads, and the write reads the folder that the files are downloaded into.
+    assert (upload["path"], download["path"]) == (SAVE["env"]["TO"], WRITE["env"]["FROM"])
+
+
+def test_a_leg_uploads_its_registry_only_when_its_scans_passed_and_before_the_callers_script_runs():
+    steps = list(SCAN)
+    assert steps.index("Trivy scan (gate)") < steps.index("save") < steps.index("Upload the leg's registry") < steps.index("test")
+    assert not [name for name in ("save", "Upload the leg's registry") if "if" in SCAN[name]]
+    # No job after the legs builds.
+    used = [step.get("uses", "").partition("@")[0] for job in (PUBLISH, ASSEMBLE) for step in job.values()]
+    assert not [action for action in used if action in ("docker/build-push-action", "docker/setup-buildx-action", "docker/setup-qemu-action")]
+
+
+def test_a_leg_scans_starts_tests_and_saves_the_image_of_the_digest_that_its_build_gave():
+    assert SCAN["build"]["uses"].partition("@")[0] == "docker/build-push-action"
+    assert (PULL["env"]["DIGEST"], SAVE["env"]["DIGEST"]) == ("${{ steps.build.outputs.digest }}",) * 2
+    built = {"outputs": "type=image,name=${{ env.SCANNED }},push-by-digest=true,name-canonical=true,push=true", "provenance": True, "sbom": "${{ inputs.push }}"}
+    assert {name: SCAN["build"]["with"][name] for name in built} == built
+    scans = [step["with"]["image-ref"] for step in SCAN.values() if step.get("uses", "").startswith("aquasecurity/trivy-action@")]
+    assert [*scans, SCAN["Smoke test (HEALTHCHECK)"]["env"]["IMAGE"], TEST["env"]["IMAGE"]] == [PULL["env"]["IMAGE"]] * 4
+
+
+def test_each_job_runs_the_same_registry_at_the_port_of_the_scanned_image():
+    scan, publish, assemble = (WORKFLOW["jobs"][job]["services"]["registry"] for job in ("scan", "publish", "assemble"))
+    port = SCANNED.partition("/")[0].partition(":")[2]
+    assert scan == publish == assemble and scan["ports"] == [f"{port}:5000"]
+    # The two inputs whose code can meet that port name it in their descriptions.
+    assert not [name for name in ("dockerfile_path", "test_script") if f"port {port}" not in INPUTS[name]["description"]]
