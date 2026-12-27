@@ -9,6 +9,13 @@ if [ -n "$kept" ]; then
   echo "The checkout kept its credentials: ${kept//$'\n'/ }" >&2
   exit 1
 fi
+# Nor may an earlier step leave it in a file: setup-trivy's checkout writes one there when it installs trivy.
+for left in "${RUNNER_TEMP:-}"/git-credentials-*.config; do
+  if [ -e "$left" ]; then
+    echo "A step left the job's token in ${left}" >&2
+    exit 1
+  fi
+done
 test "$(docker run --rm "${image}" echo ran)" = ran
 docker build --quiet --tag smoke-test-script - <<< "FROM ${image}" > /dev/null
 docker image rm smoke-test-script > /dev/null

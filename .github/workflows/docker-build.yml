@@ -361,6 +361,8 @@ jobs:
             echo "::error::test_script '${SCRIPT}' is not an executable file in the checkout of this build."
             exit 1
           fi
+          # When setup-trivy installs trivy, its own checkout leaves the job's token in such a file. The script must not find it.
+          rm -f "${RUNNER_TEMP}"/git-credentials-*.config
           "$script" "$IMAGE"
 
   build:
