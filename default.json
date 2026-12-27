@@ -18,7 +18,7 @@
   "prHourlyLimit": 2,
   "rangeStrategy": "bump",
   "lockFileMaintenance": {
-    "description": "Renovate passes the 3-day age to npm as --before, so an npm refresh takes no younger version (a .npmrc min-release-age replaces it; uv, pnpm and Bundler get no cutoff). If package.json requires a younger version, the refresh runs without the cutoff or fails, and Renovate warns. A refresh has no release date: timestamp-optional lets its status pass, and logLevelRemap below keeps that setting's own warning off the Dependency Dashboard.",
+    "description": "Renovate passes the 3-day age to npm as --before, so an npm refresh locks no younger version, and puts an older one back where the lock file alone held a younger one (a .npmrc min-release-age replaces --before). uv, pnpm and Bundler get no cutoff: their refresh takes the newest versions. If package.json requires a younger version, the npm refresh runs without the cutoff and can still auto-merge, or it fails; Renovate warns either way. A refresh has no release date: timestamp-optional lets its status pass, and logLevelRemap below keeps that setting's own warning off the Dependency Dashboard.",
     "enabled": true,
     "schedule": ["before 5am on monday"],
     "minimumReleaseAge": "3 days",
@@ -34,7 +34,9 @@
     }
   ],
   "vulnerabilityAlerts": {
+    "description": "bump, not the default update-lockfile: a fix younger than 3 days that sits in the lock file alone is put back to the older version by the Monday npm refresh.",
     "enabled": true,
+    "rangeStrategy": "bump",
     "labels": ["security"]
   },
   "packageRules": [
@@ -88,7 +90,7 @@
       "prBodyNotes": ["A version tag now points to another commit than the pinned one. Compare the two commits before merging."]
     },
     {
-      "description": "A new version from GitHub (an action, a reusable workflow, or a release or tag that a workflow input or a regex manager pins) is offered once it is 7 days old. Not setup-node's and setup-python's versions, which move with their images, nor a chodeus release, nor the Unraid versions the plugins test against.",
+      "description": "A new version from GitHub (an action, a reusable workflow, or a release or tag that a workflow input or a regex manager pins) is offered once it is 7 days old. A tag is as old as the date in its commit or tag object, which its pusher writes, unless its GitHub release was published later: a back-dated tag with no release does not wait. Not setup-node's and setup-python's versions, which move with their images, nor a chodeus release, nor the Unraid versions the plugins test against.",
       "matchDatasources": ["github-tags", "github-releases", "github-release-attachments"],
       "matchDepNames": ["!node", "!python", "!chodeus/**", "!unraid/webgui"],
       "matchUpdateTypes": ["major", "minor", "patch"],
