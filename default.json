@@ -18,7 +18,7 @@
   "prHourlyLimit": 2,
   "rangeStrategy": "bump",
   "lockFileMaintenance": {
-    "description": "The 3-day age reaches npm as --before, so a refresh takes no younger version unless a requirement has no older one. A refresh has no release date: timestamp-optional lets its status pass, and logLevelRemap below keeps that setting's warning off the Dependency Dashboard.",
+    "description": "Renovate passes the 3-day age to npm as --before, so an npm refresh takes no younger version (a .npmrc min-release-age replaces it; uv, pnpm and Bundler get no cutoff). If package.json requires a younger version, the refresh runs without the cutoff or fails, and Renovate warns. A refresh has no release date: timestamp-optional lets its status pass, and logLevelRemap below keeps that setting's own warning off the Dependency Dashboard.",
     "enabled": true,
     "schedule": ["before 5am on monday"],
     "minimumReleaseAge": "3 days",
