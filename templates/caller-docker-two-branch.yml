@@ -73,9 +73,9 @@ jobs:
     with:
       event_type: build
       status: failure
-      # In place of the default title and text, which say that the Docker build failed whichever job did.
+      # In place of the default title and text, which say that the build failed whichever job did.
       title: "❌ ${{ github.workflow }} failed: ${{ github.ref_name }}"
-      description: "A job failed; the names are below. If this commit is a release, only a run of this commit publishes its version tags: run the failed jobs again."
+      description: "A job failed; the names are below. If this commit is a release, only a run of this commit publishes its version tags: re-run all jobs."
       # Names the jobs that failed.
       needs: ${{ toJSON(needs) }}
       commit_sha: ${{ github.sha }}
