@@ -64,7 +64,7 @@ on:
         type: string
         default: ''
       release_version:
-        description: "Semver (e.g. 1.3.2) to tag this build with. For releases cut by release-please, whose tag is pushed with GITHUB_TOKEN and so cannot trigger a tag-filtered build — the caller passes the version instead. Its X.Y tag stays where it is once the repository has a tag vX.Y.Z or X.Y.Z of a later patch of that minor. 'auto' reads the version from the repository: in a run of a push to the default branch, the highest tag vX.Y.Z that points at the commit of the run; in any other run it gives no version. The call must need the job that cuts the release, so that the tag is there. With ref, 'auto' is refused. Empty = no version tags."
+        description: "Semver (e.g. 1.3.2) to tag this build with. For releases cut by release-please, whose tag is pushed with GITHUB_TOKEN and so cannot trigger a tag-filtered build — the caller passes the version instead. Its X.Y tag stays where it is once the repository has a tag vX.Y.Z or X.Y.Z of a later patch of that minor. 'auto' reads the version from the repository: in a run of a push to the default branch, the highest tag vX.Y.Z that points at the commit of the run; in any other run it gives no version. So it is not for a release that the automerge of release-please.yml cuts: that release gets its tag in a dispatched run. The call must need the job that cuts the release, so that the tag is there. With ref, 'auto' is refused. Empty = no version tags."
         required: false
         type: string
         default: ''
@@ -367,7 +367,7 @@ jobs:
     # token with packages: write. Every platform is already built in scan.
     if: ${{ inputs.push }}
     # One publish at a time per image, tag_suffix and ref of the run, whichever workflow calls this; builds with the `ref` input share one
-    # group per image and tag_suffix. queue: max keeps every waiting run, where the default replaces a pending one and would drop a release build.
+    # group per image and tag_suffix. queue: max lets up to 100 runs wait, where the default replaces a pending one and would drop a release build.
     concurrency:
       group: docker-publish-${{ needs.plan.outputs.image }}${{ inputs.tag_suffix }}-${{ inputs.ref != '' && 'ref' || github.ref }}
       queue: max
@@ -455,6 +455,8 @@ jobs:
               done <<< "$tags"
               RELEASE_VERSION=$(sort -V <<< "$RELEASE_VERSION" | tail -n 1)
               echo "The release cut from ${SHA}: ${RELEASE_VERSION:-none}."
+            else
+              echo "release_version 'auto' gives no version: this run is not a push to ${DEFAULT_BRANCH}."
             fi
           fi
           # of_run: the tags that the ref of the run gives (its branch, pr-N, a pushed version tag). tagged: a rule is on.

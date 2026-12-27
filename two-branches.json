@@ -1,6 +1,6 @@
 {
   "$schema": "https://docs.renovatebot.com/renovate-schema.json",
-  "description": "For a repository with a work branch named nightly and a default branch named main that holds its releases. Renovate works on both branches: every update lands on nightly, and main takes on its own only a Dockerfile image update that is no new major and a fix for a vulnerability alert. Callers: { \"extends\": [\"github>chodeus/chodeus-ops\", \"github>chodeus/chodeus-ops:release-line\", \"github>chodeus/chodeus-ops:two-branches\"] }",
+  "description": "For a repository with a work branch named nightly and a default branch named main that holds its releases. Renovate works on both branches: this preset changes nothing on nightly, and its two rules say which updates stay on for main. Callers: { \"extends\": [\"github>chodeus/chodeus-ops\", \"github>chodeus/chodeus-ops:release-line\", \"github>chodeus/chodeus-ops:two-branches\"] }",
   "baseBranchPatterns": ["main", "nightly"],
   "packageRules": [
     {

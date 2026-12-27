@@ -247,7 +247,7 @@ def test_auto_reads_a_version_only_in_a_push_to_the_default_branch(clone, contex
     _git(work.parent / "origin", "tag", "v1.2.3", head)
     _git(work.parent / "origin", "branch", "nightly", head)
     got = _decide(work, head, {"SHA": head, **context}, release_version="auto")
-    said = version and f"The release cut from {head}: {version}."
+    said = f"The release cut from {head}: {version}." if version else "release_version 'auto' gives no version: this run is not a push to main."
     assert got == (0, said, [*OF_RUN, SHA_TAG, ON_DEFAULT, *_versioned(version)], {"built": head, "tagged": "true"})
 
 

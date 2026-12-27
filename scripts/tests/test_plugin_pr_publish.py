@@ -38,6 +38,7 @@ while [ $# -gt 0 ]; do
 done
 ep=${ep#repos/o/r/}; ep=${ep%%\?*}
 grep -qxF -- "$ep" "$W/fail502" 2>/dev/null && { echo "gh: Server Error (HTTP 502)" >&2; exit 1; }
+grep -qxF -- "$ep" "$W/once502" 2>/dev/null && { rm "$W/once502"; echo "gh: Server Error (HTTP 502)" >&2; exit 1; }
 grep -qxF -- "$ep" "$W/gone404" 2>/dev/null && { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
 case $method in PATCH|POST|DELETE) echo "$method $ep $body" >>"$W/calls"; exit 0 ;; esac
 f="$W/api/$ep.json"
@@ -130,8 +131,9 @@ class Stub:
     def role(self, login, permission):
         self.write(f"collaborators/{login}/permission", {"permission": permission})
 
-    def fail(self, *endpoints):
-        (self.dir / "fail502").write_text("".join(f"{e}\n" for e in endpoints))
+    def fail(self, *endpoints, once=False):
+        """A 502 from these endpoints on every call; with `once`, on the first such call only."""
+        (self.dir / ("once502" if once else "fail502")).write_text("".join(f"{e}\n" for e in endpoints))
 
     def gone(self, *endpoints):
         (self.dir / "gone404").write_text("".join(f"{e}\n" for e in endpoints))
