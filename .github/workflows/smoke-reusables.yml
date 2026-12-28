@@ -20,6 +20,7 @@ on:
       - '.github/workflows/docker-build.yml'
       - '.github/workflows/release-guard.yml'
       - '.github/actions/release-line/**'
+      - '.github/actions/lock-guard/**'
       - 'scripts/tests/fixtures/healthcheck/**'
   # No paths filter: `smoke` must report on every pull request, or it cannot be a required check.
   pull_request:
@@ -193,6 +194,55 @@ jobs:
       statuses: write
     uses: ./.github/workflows/release-guard.yml
 
+  # The action on a real runner with the real `npm` and registry. Two merge commits made here lower left-pad from 1.3.0, their
+  # locks written a day and 30 days after its release. On an event that is not a pull request the action does nothing.
+  smoke-lock-guard:
+    name: lock-guard (a lowered version, young and old)
+    permissions:
+      contents: read
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+      - name: Two merge commits that lower left-pad from 1.3.0 to 1.2.0
+        run: |
+          set -euo pipefail
+          git config user.name smoke
+          git config user.email smoke@example.invalid
+          stamp=$(npm view left-pad time --json | jq -er '."1.3.0"')
+          released=$(date -u -d "$stamp" +%s)
+          lock() {
+            jq -n --arg version "$1" '{name: "smoke", lockfileVersion: 3, requires: true,
+              packages: {"": {name: "smoke"}, "node_modules/left-pad": {version: $version}}}' > smoke/package-lock.json
+            git add smoke
+          }
+          mkdir smoke
+          echo '{"name": "smoke"}' > smoke/package.json
+          lock 1.3.0
+          git commit -q -m base
+          base=$(git rev-parse HEAD)
+          for days in 1 30; do
+            lock 1.2.0
+            GIT_AUTHOR_DATE="@$((released + days * 86400)) +0000" git commit -q -m refresh
+            refresh=$(git rev-parse HEAD)
+            git checkout -q --detach "$base"
+            git merge -q --no-ff -m merge "$refresh"
+            git tag "written-day-$days"
+            git checkout -q --detach "$base"
+          done
+      - run: git checkout -q --detach written-day-1
+      - id: young
+        continue-on-error: true
+        uses: ./.github/actions/lock-guard
+      - run: git checkout -q --detach written-day-30
+      - uses: ./.github/actions/lock-guard
+      - name: The lock written a day after the release is stopped on a pull request, and on no other event
+        env:
+          YOUNG: ${{ steps.young.outcome }}
+          WANT: ${{ github.event_name == 'pull_request' && 'failure' || 'success' }}
+        run: test "$YOUNG" = "$WANT"
+
   # The one check to require on main. A new job above joins `needs`, or the gate never sees it (test_smoke_gate.py).
   smoke:
     name: smoke
@@ -208,6 +258,7 @@ jobs:
       - smoke-docker-build-ref
       - smoke-release-line
       - smoke-release-guard
+      - smoke-lock-guard
     permissions: {}
     runs-on: ubuntu-latest
     steps:
