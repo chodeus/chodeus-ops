@@ -9,7 +9,8 @@
     "schedule:weekends",
     "group:allNonMajor",
     "customManagers:dockerfileVersions",
-    "customManagers:githubActionsVersions"
+    "customManagers:githubActionsVersions",
+    "helpers:pinGitHubActionDigestsToSemver"
   ],
   "timezone": "America/Los_Angeles",
   "labels": ["dependencies"],
