@@ -210,7 +210,11 @@ jobs:
           set -euo pipefail
           git config user.name smoke
           git config user.email smoke@example.invalid
-          stamp=$(npm view left-pad time --json | jq -er '."1.3.0"')
+          for try in 1 2 3; do
+            stamp=$(timeout 120 npm view left-pad time --json | jq -er '."1.3.0"') && break
+            [ "$try" = 3 ] && { echo "::error::The registry gave no date for left-pad 1.3.0 in three tries."; exit 1; }
+            sleep 10
+          done
           released=$(date -u -d "$stamp" +%s)
           lock() {
             jq -n --arg version "$1" '{name: "smoke", lockfileVersion: 3, requires: true,
