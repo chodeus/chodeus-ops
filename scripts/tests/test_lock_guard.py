@@ -60,9 +60,9 @@ def _commit_at(origin, when, committed=None):
 
 
 def _pull(tmp_path, locks, also=(), rebased=None, later=None, relocked=None):
-    """An origin whose `pull` branch is the merge commit GitHub makes of a pull request: it moves each lock from its first text
-    to its second (None: no such file) and changes each `also` file, in one commit written at WRITTEN and committed again at
-    `rebased`; `later` adds a commit at that time, which touches no lock or writes the `relocked` ones."""
+    """An origin whose `pull` branch is the merge commit GitHub makes of a pull request that moves each lock from its first text to its second."""
+    # A text of None: no such file. Each `also` file changes in the same commit, which is written at WRITTEN and committed again at
+    # `rebased`. `later` adds a commit at that time: it touches no lock, or writes the `relocked` ones.
     origin = tmp_path / "origin"
     origin.mkdir()
     _git(origin, "init", "-q", "-b", "main")
