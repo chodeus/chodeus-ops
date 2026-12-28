@@ -74,7 +74,7 @@ jobs:
       version: ${{ steps.cut.outputs.version }}
     steps:
       - name: Checkout plugin repo
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           path: repo
           # The branch tip, not the event commit: a queued or re-run job's commit can be behind the branch it pushes to.
@@ -108,7 +108,7 @@ jobs:
           echo "release scripts ref: $ref"
 
       - name: Checkout release scripts
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           repository: chodeus/chodeus-ops
           ref: ${{ steps.opsref.outputs.ref }}
