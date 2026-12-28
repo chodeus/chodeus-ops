@@ -146,7 +146,7 @@
       "rangeStrategy": "replace"
     },
     {
-      "description": "requires-python states the Python versions a project supports and is changed by hand. No update at all: replace still moves the lower bound of a range that has an upper one.",
+      "description": "requires-python states the Python versions a project supports and is changed by hand. No update at all: with replace, a Python release above a range's upper bound moves its lower bound too.",
       "matchManagers": ["pep621"],
       "matchDepTypes": ["requires-python"],
       "enabled": false
