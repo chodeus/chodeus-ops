@@ -69,7 +69,7 @@ if end == "git/matching-refs/tags/v":
 if part[0] == "compare":
     base, _, new = end.removeprefix("compare/").partition("...")
     base = head(base)
-    rows = [row.strip().split("\t", 4) for row in git("log", "--reverse", "--format=%H%x09%an%x09%P%x09%T%x09%B%x00", f"{{base}}..{{new}}").split("\0") if row.strip()]
+    rows = [row.strip("\n").split("\t", 4) for row in git("log", "--reverse", "--format=%H%x09%an%x09%P%x09%T%x09%B%x00", f"{{base}}..{{new}}").split("\0") if row.strip()]
     status = "identical" if base == new else "behind" if inside(new, base) else "ahead" if inside(base, new) else "diverged"
     # GitHub knows no account for a commit made with an unknown address.
     answer({{"status": status, "commits": [{{"author": None if by == "nobody" else {{"login": by}}, "parents": [{{"sha": one}} for one in parents.split()],
@@ -163,7 +163,7 @@ class Hub:
         for name, text in files.items():
             (self.tree / name).write_text(text)
         self.git("add", "-A")
-        self.git("commit", "-q", "--allow-empty", f"--author={by} <t@example.com>", "-m", message)
+        self.git("commit", "-q", "--allow-empty", "--allow-empty-message", f"--author={by} <t@example.com>", "-m", message)
         return self.git("rev-parse", "HEAD")
 
     def push(self, branch, message, files, by="o", ref=None):
@@ -278,6 +278,15 @@ def test_a_commit_made_by_hand_on_main_waits_for_a_person_in_a_pull_request(hub,
     # A re-run opens no second pull request, and says the same.
     result = hub.run(release)
     assert result == (1, stopped, [])
+
+
+def test_a_commit_made_by_hand_with_no_title_is_named_by_its_id(hub):
+    commit = hub.push("main", "", {"app.txt": "one\n"})
+    release = hub.next_release()
+    before = hub.nightly()
+    code, stopped, _ = hub.run(release)
+    assert (code, hub.nightly()) == (1, before)
+    assert f"main has a change made by hand ({commit})" in stopped
 
 
 def _promote(hub, *options):

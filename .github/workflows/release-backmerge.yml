@@ -134,7 +134,7 @@ jobs:
           # What a person did on the default branch, such as a revert, can take work out of the work branch, so a person merges it.
           # That is any commit but the bots', and a merge whose content is not what git makes of its two sides: a clean promotion passes.
           if ! commits=$(asked --paginate "${repo}/compare/${WORK}...${GITHUB_SHA}?per_page=100" \
-            --jq '.commits[] | "\(.sha) \(.parents | length) \(.author.login) \(.commit.tree.sha) \(.commit.message | split("\n")[0])"'); then
+            --jq '.commits[] | "\(.sha) \(.parents | length) \(.author.login) \(.commit.tree.sha) \(.commit.message | split("\n")[0] // "")"'); then
             stop "Could not compare ${WORK} with ${tag}, so ${WORK} did not get it. Re-run this job."
           fi
           own=""
@@ -143,7 +143,7 @@ jobs:
               " " | "1 github-actions[bot]" | "1 renovate[bot]") continue ;;
               2\ *) [ "$(git merge-tree --write-tree "${sha}^1" "${sha}^2" | head -n 1)" != "$tree" ] || continue ;;
             esac
-            own=$subject
+            own=${subject:-$sha}
             break
           done <<< "$commits"
           if [ -n "$own" ]; then
