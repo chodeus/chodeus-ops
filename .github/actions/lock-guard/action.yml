@@ -1,0 +1,20 @@
+name: Lock guard
+description: >-
+  Fails a pull request that changes a `package-lock.json` without the `package.json` beside it and lowers a package from a version
+  that was published less than `days` days and one hour before the lock was written: a lock file refresh that waits `days` days for
+  a release can take such a version out. The lock was written at the oldest commit of the pull request that changed it, and a
+  merge commit does not count. A version that the registry no longer has does not count either.
+  The job checks the repository out first, with `fetch-depth: 0` and the default `ref`, and has `npm`. On any other event the step does nothing.
+
+inputs:
+  days:
+    description: 'The release age that the refresh waits for, in days.'
+    default: '3'
+
+runs:
+  using: composite
+  steps:
+    - shell: bash
+      env:
+        DAYS: ${{ inputs.days }}
+      run: python3 "$GITHUB_ACTION_PATH/lock_guard.py"
