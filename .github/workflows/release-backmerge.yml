@@ -1,7 +1,8 @@
 name: Reusable — release merge-back
 
 # For a repository whose work branch is promoted to its default branch before each release: brings the release back into the work branch.
-# It only ever adds commits there. Call it on each push to the default branch, after the job that publishes the image.
+# It only ever adds commits there. What release-please or Renovate committed to the default branch goes in by itself; a commit by anybody else waits in a pull request.
+# Call it on each push to the default branch, after the job that publishes the image.
 # The work branch must take a push without a pull request, and each check it requires must run on every push to the default branch.
 
 on:
