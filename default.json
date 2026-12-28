@@ -90,7 +90,7 @@
       "prBodyNotes": ["A version tag now points to another commit than the pinned one. Compare the two commits before merging."]
     },
     {
-      "description": "A pin behind a major tag (# v7) is read as v7.0.0, so a newer full version (# v7.0.1) reaches it as a version update, minor and patch in one, by the 7-day rule below. replace reads the pin as written where the action has no v7.0.0 tag. A reference with no pin keeps the default reading, so the pin rule still pins it.",
+      "description": "A pin behind a major tag (# v7) is read as v7.0.0, so a newer full version (# v7.0.1) reaches it as one version update, by the 7-day rule below. replace, not bump: with bump a pin whose action has no v7.0.0 tag gets no update at all. No patch update of its own: it could move the pin back. A reference with no pin keeps the default reading, so the pin rule below still pins it.",
       "matchManagers": ["github-actions"],
       "matchDepTypes": ["action", "workflow"],
       "matchCurrentValue": "/^v?\\d+$/",
@@ -101,7 +101,7 @@
       "separateMinorPatch": false
     },
     {
-      "description": "Such a pin's digest bump is dropped while a version update of the same pin is in its branch. Alone, when the action has no full version tags or its major has no newer release that is 7 days old, it does not wait and is merged by hand.",
+      "description": "Such a pin's digest bump is dropped while a version update of the same pin is in its branch. Alone (the action has no full version tags, or the major tag moved with no newer version behind it) it does not wait and is merged by hand: no release dates the new commit.",
       "matchManagers": ["github-actions"],
       "matchDepTypes": ["action", "workflow"],
       "matchUpdateTypes": ["digest"],
