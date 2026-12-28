@@ -18,6 +18,7 @@ on:
       - '.github/workflows/notify-discord.yml'
       - '.github/workflows/smoke-reusables.yml'
       - '.github/workflows/docker-build.yml'
+      - '.github/workflows/release-backmerge.yml'
       - '.github/workflows/release-guard.yml'
       - '.github/actions/release-line/**'
       - '.github/actions/lock-guard/**'
@@ -194,6 +195,15 @@ jobs:
       statuses: write
     uses: ./.github/workflows/release-guard.yml
 
+  # This repository has no release tag, so the real `gh` finds none at this commit and the job ends before its first write.
+  smoke-release-backmerge:
+    name: release-backmerge (no release tag)
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    uses: ./.github/workflows/release-backmerge.yml
+
   # The action on a real runner with the real `npm` and registry. Two merge commits made here lower left-pad from 1.3.0, their
   # locks written a day and 30 days after its release. On an event that is not a pull request the action does nothing.
   smoke-lock-guard:
@@ -262,6 +272,7 @@ jobs:
       - smoke-docker-build-ref
       - smoke-release-line
       - smoke-release-guard
+      - smoke-release-backmerge
       - smoke-lock-guard
     permissions: {}
     runs-on: ubuntu-latest
