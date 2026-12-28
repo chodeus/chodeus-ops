@@ -75,7 +75,7 @@ if part[0] == "compare":
 if method == "PATCH" and end == "git/refs/heads/nightly":
     if state["refuse"] > 0:
         state["refuse"] -= 1
-        refuse('Required status check "slow" is expected.')
+        refuse(state["why"])
     if given["force"] != "true" and not inside(head("nightly"), given["sha"]): refuse("Update is not a fast forward")
     git("update-ref", "refs/heads/nightly", given["sha"]); answer()
 if method == "POST" and end == "git/refs":
@@ -143,7 +143,7 @@ class Hub:
         monkeypatch.setenv("PATH", f"{tools}{os.pathsep}{os.environ['PATH']}")
         monkeypatch.setenv("TOOLS", str(tmp_path))
         monkeypatch.setenv("GH_STATE", str(tmp_path))
-        self.set(refuse=0, strict=False, race=None, pulls=[], waiting={}, checked=[], down={})
+        self.set(refuse=0, why='Required status check "slow" is expected.', strict=False, race=None, pulls=[], waiting={}, checked=[], down={})
         subprocess.run(["git", "init", "-q", "-b", "nightly", str(self.tree)], check=True)
         self.commit("feat: the app", {"app.txt": "one\ntwo\nthree\n", "version.txt": "1.0.0\n"})
         self.git("switch", "-q", "-c", "main")
@@ -173,14 +173,15 @@ class Hub:
         path = self.dir / "state.json"
         path.write_text(json.dumps({**(json.loads(path.read_text()) if path.exists() else {}), **values}))
 
-    def run(self, commit=None):
+    def run(self, commit=None, event="push", branch="main"):
         """The step in a run of `commit`: its code, the output `stopped`, the writes it made."""
         given = {"${{ github.token }}": "a-token", "${{ github.event.repository.default_branch }}": "main",
                  "${{ inputs.work_branch }}": NIGHTLY, "${{ github.workflow_ref }}": "o/r/.github/workflows/publish.yml@refs/heads/main"}
         for name in ("calls", "sleeps", "output"):
             (self.dir / name).unlink(missing_ok=True)
         env = {**os.environ, **{name: given[value] for name, value in STEP["env"].items()}, "GITHUB_REPOSITORY": "o/r",
-               "GITHUB_REPOSITORY_OWNER": "o", "GITHUB_SHA": commit or self.release, "GITHUB_OUTPUT": str(self.dir / "output")}
+               "GITHUB_REPOSITORY_OWNER": "o", "GITHUB_SHA": commit or self.release, "GITHUB_OUTPUT": str(self.dir / "output"),
+               "GITHUB_EVENT_NAME": event, "GITHUB_REF": f"refs/heads/{branch}"}
         done = subprocess.run(["bash", "-c", STEP["run"]], env=env, capture_output=True, text=True, check=False)
         self.said = done.stdout + done.stderr
         lines = {name: (self.dir / name).read_text().splitlines() if (self.dir / name).exists() else [] for name in ("calls", "sleeps", "output")}
@@ -209,7 +210,8 @@ def _opened(release):
 
 
 def test_a_nightly_that_did_not_move_becomes_the_release_commit(hub):
-    assert hub.run() == (0, "", [MOVE.format(hub.release), f"POST {BUILD}"])
+    result = hub.run()
+    assert result == (0, "", [MOVE.format(hub.release), f"POST {BUILD}"])
     assert hub.nightly()[0][0] == hub.release
     assert hub.sleeps == []
 
@@ -217,7 +219,8 @@ def test_a_nightly_that_did_not_move_becomes_the_release_commit(hub):
 def test_new_work_in_nightly_stays_and_the_release_is_added(hub):
     work = hub.push("nightly", "feat: being tested", WORK)
     before = hub.nightly()[0]
-    assert hub.run() == (0, "", [*_opened(hub.release), MERGE.format(hub.release), f"DELETE git/refs/heads/{BRANCH}", f"POST {BUILD}"])
+    result = hub.run()
+    assert result == (0, "", [*_opened(hub.release), MERGE.format(hub.release), f"DELETE git/refs/heads/{BRANCH}", f"POST {BUILD}"])
     commits, files = hub.nightly()
     assert {*before, work, hub.release} <= set(commits)
     assert files == {"new.txt": "being tested", "app.txt": "one\ntwo\nthree\nfour", "version.txt": "1.1.0"}
@@ -241,7 +244,8 @@ def test_a_clash_leaves_nightly_as_it_is_and_names_the_pull_request(hub):
                                   "Resolve the conflicts in #7, then merge it with a merge commit.")
     assert (hub.nightly(), f"POST {BUILD}" in calls) == (before, False)
     # A re-run finds the pull request that is open, and says the same.
-    assert hub.run() == (1, stopped, [MERGE.format(hub.release)])
+    result = hub.run()
+    assert result == (1, stopped, [MERGE.format(hub.release)])
 
 
 @pytest.mark.parametrize("message", ['Revert "feat: the app" (#9)', "revert: the app", "fix(app): reverts the new line", "fix: go back\n\nThis reverts commit 0123456."])
@@ -255,8 +259,9 @@ def test_a_revert_on_main_never_takes_the_work_out_of_nightly(hub, message, move
     before = hub.nightly()
     code, stopped, calls = hub.run(release)
     assert (code, calls, hub.nightly()) == (1, [], before)
-    assert stopped == (f"v1.1.1 is not in nightly: main has a revert that nightly lacks ({message.splitlines()[0]}), "
-                       "and merging it would take that work out of nightly too. Merge main into nightly by hand, then revert the revert there.")
+    assert stopped == (f"v1.1.1 is not in nightly, which is unchanged: main has a revert that nightly lacks ({message.splitlines()[0]}), "
+                       "and merging it can take work out of nightly. Merge main into nightly by hand. "
+                       "If nightly must keep that work, revert the revert there.")
 
 
 def test_a_revert_that_nightly_has_too_does_not_stop_the_release(hub):
@@ -266,14 +271,38 @@ def test_a_revert_that_nightly_has_too_does_not_stop_the_release(hub):
     hub.git("merge", "-q", "--no-ff", "-m", "chore: promote nightly to main", "nightly")
     release = hub.push("main", "chore(main): release 1.1.1", {"version.txt": "1.1.1\n"})
     hub.git("push", "-q", "../o.git", f"{release}:refs/tags/v1.1.1")
-    assert hub.run(release) == (0, "", [MOVE.format(release), f"POST {BUILD}"])
+    result = hub.run(release)
+    assert result == (0, "", [MOVE.format(release), f"POST {BUILD}"])
 
 
 def test_a_push_to_main_that_is_no_release_changes_nothing(hub):
     commit = hub.push("main", "chore(deps): a new digest", {"app.txt": "two\n"})
     before = hub.nightly()
-    assert hub.run(commit) == (0, "", [])
+    result = hub.run(commit)
+    assert result == (0, "", [])
     assert hub.nightly() == before
+
+
+@pytest.mark.parametrize("event,branch", [("workflow_dispatch", "nightly"), ("push", "nightly"), ("workflow_dispatch", "main")])
+def test_the_build_it_started_and_any_run_but_a_push_to_main_starts_no_build_again(hub, event, branch):
+    hub.run()
+    assert hub.nightly()[0][0] == hub.release
+    result = hub.run(event=event, branch=branch)
+    assert result == (0, "", [])
+
+
+def test_a_merge_back_branch_left_by_an_earlier_cut_of_the_release_is_not_taken_for_it(hub):
+    hub.push("nightly", "feat: being tested", WORK)
+    hub.git("push", "-q", "../o.git", f"{hub.release}:refs/heads/{BRANCH}")
+    hub.set(pulls=[{"number": 7, "state": "open", "head": BRANCH, "base": "nightly"}])
+    again = hub.push("main", "fix: a hotfix", {"fix.txt": "fixed\n"})
+    hub.git("push", "-q", "-f", "../o.git", f"{again}:refs/tags/v1.1.0")
+    hub.set(checked=[hub.release, again])
+    result = hub.run(again)
+    assert result[:2] == (0, "")
+    commits, files = hub.nightly()
+    assert again in commits
+    assert (files["fix.txt"], files["new.txt"]) == ("fixed", "being tested")
 
 
 @pytest.mark.parametrize("moved", [False, True], ids=["nightly did not move", "nightly moved"])
@@ -296,19 +325,21 @@ def test_a_branch_that_wants_its_pull_requests_up_to_date_gets_an_updated_one_wi
     assert {work, hub.release} <= set(hub.nightly()[0])
 
 
-def test_after_30_minutes_of_refusals_it_stops_with_the_last_reason(hub):
-    hub.set(refuse=99)
+def test_after_30_minutes_of_refusals_it_stops_with_the_last_reason_on_one_line(hub):
+    hub.set(refuse=99, why='Repository rule violations found\n\nRequired status check "slow" is expected.\n')
     before = hub.nightly()
     code, stopped, calls = hub.run()
     assert (code, len(calls), len(hub.sleeps), hub.nightly()) == (1, 60, 59, before)
     assert stopped == ('v1.1.0 is not in nightly, which is unchanged: GitHub refused it for 30 minutes '
-                       '(Required status check "slow" is expected. (HTTP 422)). Re-run this job.')
+                       '(Repository rule violations found  Required status check "slow" is expected.  (HTTP 422)). Re-run this job.')
 
 
 def test_a_re_run_after_the_release_is_in_nightly_starts_the_build_again(hub):
     hub.set(down={f"POST {BUILD.split()[0]}": 3})
-    assert hub.run()[:2] == (1, "nightly has v1.1.0, but its image build did not start. Re-run this job.")
-    assert hub.run() == (0, "", [f"POST {BUILD}"])
+    result = hub.run()
+    assert result[:2] == (1, "nightly has v1.1.0, but its image build did not start. Re-run this job.")
+    result = hub.run()
+    assert result == (0, "", [f"POST {BUILD}"])
 
 
 @pytest.mark.parametrize("endpoint,said", [
@@ -319,7 +350,9 @@ def test_a_read_that_fails_once_is_made_again_and_one_that_fails_three_times_sto
     endpoint = f"GET {endpoint.format(hub.release)}"
     before = hub.nightly()
     hub.set(down={endpoint: 3})
-    assert hub.run() == (1, said, [])
+    result = hub.run()
+    assert result == (1, said, [])
     assert hub.nightly() == before
     hub.set(down={endpoint: 1})
-    assert (hub.run()[0], hub.sleeps, hub.nightly()[0][0]) == (0, ["5"], hub.release)
+    result = hub.run()
+    assert (result[0], hub.sleeps, hub.nightly()[0][0]) == (0, ["5"], hub.release)
