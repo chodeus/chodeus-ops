@@ -20,10 +20,10 @@ LOCK = "package-lock.json"
 # When the refresh wrote its lock, and two publish times: one its 3-day limit takes out, one it lets through.
 WRITTEN = datetime(2031, 5, 12, 4, 0, tzinfo=timezone.utc)
 YOUNG, OLD = WRITTEN - timedelta(days=2), WRITTEN - timedelta(days=30)
-# Answers `npm view <name> time --json` from the files a test wrote and records the name; any other call exits with 64.
+# Answers `npm view <name> time versions --json` from the files a test wrote and records the name; any other call exits with 64.
 NPM = """#!/usr/bin/env bash
 answer="$ANSWERS/npm/${2//\\//%}"
-if [ "$#" -ne 4 ] || [ "$1 $3 $4" != "view time --json" ] || [ ! -f "$answer.code" ]; then
+if [ "$#" -ne 5 ] || [ "$1 $3 $4 $5" != "view time versions --json" ] || [ ! -f "$answer.code" ]; then
   echo "unexpected npm call: $*" >&2
   exit 64
 fi
@@ -37,8 +37,9 @@ UNKNOWN = json.dumps({"error": {"code": "E404", "summary": "Not Found - GET http
                                 "detail": "The requested resource 'left@*' could not be found or you do not have permission to access it."}}, indent=2)
 DOWN = json.dumps({"error": {"code": "ECONNREFUSED", "detail": "This is a problem related to network connectivity.",
                              "summary": "FetchError: request to https://registry.example.invalid/left failed, reason: connect ECONNREFUSED"}}, indent=2)
-STOPPED = ("::error::This pull request lowers {} package version(s) that were under {} days old when its lock was written. "
-           "Do not merge it: run the refresh again after the times above, or close it.")
+STOPPED = ("::error::This pull request lowers {} package version(s) that were too young when its lock was written. Do not merge it: "
+           "run the refresh again when each is {} days old. If the older version is wanted, pin it in package.json: "
+           "a lock is not judged when the package.json beside it changes too.")
 
 
 def _lock(held):
@@ -91,11 +92,12 @@ def _refresh(tmp_path, before, after, **more):
     _pull(tmp_path, {LOCK: (before, after)}, **more)
 
 
-def _published(tmp_path, name, times=None, out=None, err="", code=0):
-    """What `npm` answers for one package: the dates of these versions, or `out` and `err` with an exit code."""
+def _published(tmp_path, name, times=None, out=None, err="", code=0, gone=()):
+    """What `npm` answers for one package: the dates of `times` and those versions but the `gone` ones, or `out` and `err` with a code."""
     stamps = {version: when.strftime("%Y-%m-%dT%H:%M:%S.000Z") for version, when in {"created": OLD, "modified": YOUNG, **(times or {})}.items()}
+    known = {"time": stamps, "versions": [version for version in times or {} if version not in gone]}
     (tmp_path / "npm").mkdir(exist_ok=True)
-    (tmp_path / "npm" / f"{name.replace('/', '%')}.out").write_text(json.dumps(stamps, indent=2) if out is None else out)
+    (tmp_path / "npm" / f"{name.replace('/', '%')}.out").write_text(json.dumps(known, indent=2) if out is None else out)
     (tmp_path / "npm" / f"{name.replace('/', '%')}.err").write_text(err)
     (tmp_path / "npm" / f"{name.replace('/', '%')}.code").write_text(str(code))
 
@@ -150,8 +152,9 @@ def test_a_refresh_that_lowers_a_version_under_three_days_old_fails(tmp_path):
     _published(tmp_path, "left", {"1.2.2": OLD, "1.2.3": YOUNG})
     run = _act(tmp_path)
     assert (run.returncode, run.stdout.splitlines()) == (1, [
-        "::error::package-lock.json: left 1.2.3 -> 1.2.2. 1.2.3 was published on 2031-05-10, under 3 days before this lock was written "
-        "(2031-05-12): a refresh with a release-age limit takes such a version out. A refresh after 2031-05-13 04:00 UTC keeps it.",
+        "::error::package-lock.json: left 1.2.3 -> 1.2.2. 1.2.3 was published on 2031-05-10 04:00 UTC, less than 3 days and one hour before "
+        "this lock was written (2031-05-12 04:00 UTC): a refresh that waits 3 days for a release can take it out. "
+        "It is 3 days old at 2031-05-13 04:00 UTC.",
         STOPPED.format(1, 3)])
     assert _calls(tmp_path) == ["left"]
 
@@ -165,19 +168,24 @@ def test_a_lowered_version_that_was_old_enough_passes(tmp_path):
 
 @pytest.mark.parametrize("before,after", [
     pytest.param({"left": "1.2.3"}, {"left": "1.2.4"}, id="a raised version"),
+    pytest.param({"left": "1.9.0"}, {"left": "2.0.0"}, id="it is raised to a newer line"),
     pytest.param({"left": "1.2.3", "outer/node_modules/left": "1.4.0"}, {"left": "1.4.0"}, id="a newer version of its line stays"),
     pytest.param({"left": "1.2.3", "outer/node_modules/left": "1.2.0"}, {"left": "1.4.0", "outer/node_modules/left": "1.2.0"},
                  id="it is raised in its place while an older copy stays elsewhere"),
     pytest.param({"left": "1.5.0", "outer/node_modules/left": "1.2.3"}, {"left": "1.2.3", "other/node_modules/left": "1.5.0"},
                  id="two versions trade places"),
-    pytest.param({"left": "2.0.1", "outer/node_modules/left": "1.9.0"}, {"left": "1.9.0"}, id="its line is gone"),
+    pytest.param({"left": "2.0.1", "outer/node_modules/left": "1.9.0"}, {"outer/node_modules/left": "1.9.0"},
+                 id="its line is gone and an older line stays where it was"),
+    pytest.param({"left": "0.3.1", "outer/node_modules/left": "0.2.9"}, {"outer/node_modules/left": "0.2.9"},
+                 id="below 1.0.0 a minor is a line: it is gone and an older one stays where it was"),
+    pytest.param({"left": "2.0.1", "outer/node_modules/left": "1.9.0"}, {"left": "1.9.0", "other/node_modules/left": "2.3.0"},
+                 id="an older line takes its place while its own line is raised elsewhere"),
     pytest.param({"left": "1.2.3"}, {"right": "1.0.0"}, id="the package is gone"),
-    pytest.param({"left": "0.3.1"}, {"left": "0.2.9"}, id="below 1.0.0 another minor is another line"),
     pytest.param({"left": "2.0.0-rc.1"}, {"left": "2.0.0"}, id="a pre-release becomes its release"),
     pytest.param({"left": "1.9.0"}, {"left": "1.10.0"}, id="numbers are not compared as text"),
     pytest.param({"left": {"resolved": "packages/left", "link": True}}, {"left": "1.2.3"}, id="a link, which has no version, becomes a package"),
 ])
-def test_a_change_that_lowers_no_version_within_its_line_passes_and_asks_the_registry_nothing(tmp_path, before, after):
+def test_a_change_that_lowers_no_version_passes_and_asks_the_registry_nothing(tmp_path, before, after):
     _refresh(tmp_path, before, after)
     run = _act(tmp_path)
     assert (run.returncode, run.stdout, _calls(tmp_path)) == (0, "", [])
@@ -185,6 +193,8 @@ def test_a_change_that_lowers_no_version_within_its_line_passes_and_asks_the_reg
 
 @pytest.mark.parametrize("before,after,lowers", [
     pytest.param({"left": "1.2.3", "outer/node_modules/left": "1.2.0"}, {"left": "1.2.0"}, "left 1.2.3 -> 1.2.0", id="to a copy it held already"),
+    pytest.param({"left": "1.2.0", "outer/node_modules/left": "1.2.3"}, {"left": "1.2.0"}, "left 1.2.3 -> 1.2.0",
+                 id="to an older copy that stays where it was"),
     pytest.param({"outer/node_modules/@scope/tool": "0.4.2"}, {"@scope/tool": "0.4.1"}, "@scope/tool 0.4.2 -> 0.4.1", id="a scoped package that moved"),
     pytest.param({"alias": {"name": "left", "version": "1.2.3"}}, {"alias": {"name": "left", "version": "1.2.2"}}, "left 1.2.3 -> 1.2.2",
                  id="a package installed under another name"),
@@ -192,6 +202,13 @@ def test_a_change_that_lowers_no_version_within_its_line_passes_and_asks_the_reg
     pytest.param({"left": "1.10.0"}, {"left": "1.9.0", "outer/node_modules/left": "1.8.0"}, "left 1.10.0 -> 1.9.0", id="to the newest of two older ones"),
     pytest.param({"left": "1.2.3", "outer/node_modules/left": "1.5.0"}, {"left": "1.2.2", "outer/node_modules/left": "1.5.0"}, "left 1.2.3 -> 1.2.2",
                  id="in its place, while a newer one of its line stays elsewhere"),
+    pytest.param({"left": "1.2.3"}, {"left": "1.5.0", "outer/node_modules/left": "1.2.2"}, "left 1.2.3 -> 1.2.2",
+                 id="in another place, while a newer one of its line takes its own"),
+    pytest.param({"left": "1.2.3", "one/node_modules/left": "1.2.0"},
+                 {"left": "1.5.0", "one/node_modules/left": "1.2.0", "two/node_modules/left": "1.2.0"}, "left 1.2.3 -> 1.2.0",
+                 id="to a copy it held already, in one more place, while a newer one of its line takes its own"),
+    pytest.param({"left": "2.0.1", "outer/node_modules/left": "1.9.0"}, {"left": "1.9.0"}, "left 2.0.1 -> 1.9.0", id="to an older line, in its place"),
+    pytest.param({"left": "0.3.1"}, {"left": "0.2.9"}, "left 0.3.1 -> 0.2.9", id="below 1.0.0, to an older minor in its place"),
 ])
 def test_each_way_a_lock_lowers_a_package_is_found(tmp_path, before, after, lowers):
     name, was = lowers.split()[:2]
@@ -199,7 +216,7 @@ def test_each_way_a_lock_lowers_a_package_is_found(tmp_path, before, after, lowe
     _published(tmp_path, name, {was: YOUNG})
     run = _act(tmp_path)
     assert (run.returncode, run.stdout.splitlines()[1:]) == (1, [STOPPED.format(1, 3)])
-    assert run.stdout.startswith(f"::error::package-lock.json: {lowers}. {was} was published on 2031-05-10, ")
+    assert run.stdout.startswith(f"::error::package-lock.json: {lowers}. {was} was published on 2031-05-10 04:00 UTC, ")
 
 
 def test_each_lock_is_judged_unless_its_own_package_json_changed(tmp_path):
@@ -234,22 +251,54 @@ def test_the_lock_does_not_look_newer_after(tmp_path, more):
     assert _act(tmp_path).stdout.splitlines()[1:] == [STOPPED.format(1, 3)]
 
 
+@pytest.mark.parametrize("kept,mains,code,said", [
+    pytest.param("1.2.2", "1.2.3", 1, "::error::No commit of this pull request changed package-lock.json outside a merge, so the guard cannot "
+                                      "tell when the lock was written. Take the file from the base branch, or change it in a commit of its own.\n",
+                 id="an older one, which lowers a version: the guard cannot date it"),
+    pytest.param("1.2.3", "1.2.2", 0, "", id="a newer one, which lowers nothing"),
+])
+def test_a_pull_request_whose_merge_of_main_kept_its_own_lock(tmp_path, kept, mains, code, said):
+    origin = tmp_path / "origin"
+    origin.mkdir()
+    _git(origin, "init", "-q", "-b", "main")
+    (origin / "package.json").touch()
+    (origin / LOCK).write_text(_lock({"left": kept}))
+    _commit_at(origin, OLD)
+    _git(origin, "branch", "refresh")
+    (origin / LOCK).write_text(_lock({"left": mains}))
+    _commit_at(origin, WRITTEN - timedelta(days=1))
+    _git(origin, "checkout", "-q", "refresh")
+    _git(origin, "merge", "-q", "--no-commit", "-s", "ours", "main")
+    _commit_at(origin, WRITTEN)
+    _git(origin, "checkout", "-q", "-b", "pull", "main")
+    _git(origin, "merge", "-q", "--no-ff", "-m", "Merge refresh into main", "refresh")
+    _published(tmp_path, "left", {"1.2.3": YOUNG})
+    run = _act(tmp_path)
+    assert (run.returncode, run.stdout, _calls(tmp_path)) == (code, said, [])
+
+
 @pytest.mark.parametrize("age,code", [
     pytest.param(timedelta(days=3, minutes=30), 1, id="half an hour past the limit: the refresh may have run that long before its commit"),
     pytest.param(timedelta(days=3, hours=2), 0, id="two hours past the limit"),
 ])
-def test_the_limit_has_an_hour_of_slack(tmp_path, age, code):
+def test_the_limit_has_an_hour_of_slack_and_the_stop_names_it(tmp_path, age, code):
     _refresh(tmp_path, {"left": "1.2.3"}, {"left": "1.2.2"})
     _published(tmp_path, "left", {"1.2.3": WRITTEN - age})
-    assert _act(tmp_path).returncode == code
+    run = _act(tmp_path)
+    assert (run.returncode, run.stdout.split(": a refresh")[0]) == (code, code * (
+        "::error::package-lock.json: left 1.2.3 -> 1.2.2. 1.2.3 was published on 2031-05-09 03:30 UTC, less than 3 days and one hour before "
+        "this lock was written (2031-05-12 04:00 UTC)"))
 
 
 def test_days_sets_the_age_a_version_needs(tmp_path):
     _refresh(tmp_path, {"left": "1.2.3"}, {"left": "1.2.2"})
     _published(tmp_path, "left", {"1.2.3": WRITTEN - timedelta(days=5)})
     run = _act(tmp_path, days="7")
-    assert run.returncode == 1 and "published on 2031-05-07, under 7 days before" in run.stdout
-    assert run.stdout.splitlines()[1:] == [STOPPED.format(1, 7)]
+    assert (run.returncode, run.stdout.splitlines()) == (1, [
+        "::error::package-lock.json: left 1.2.3 -> 1.2.2. 1.2.3 was published on 2031-05-07 04:00 UTC, less than 7 days and one hour before "
+        "this lock was written (2031-05-12 04:00 UTC): a refresh that waits 7 days for a release can take it out. "
+        "It is 7 days old at 2031-05-14 04:00 UTC.",
+        STOPPED.format(1, 7)])
 
 
 def test_days_that_is_no_number_fails(tmp_path):
@@ -261,8 +310,9 @@ def test_days_that_is_no_number_fails(tmp_path):
 @pytest.mark.parametrize("answer", [
     pytest.param({"out": UNKNOWN, "code": 1}, id="a package the registry does not have"),
     pytest.param({"times": {"1.2.2": OLD}}, id="no date for the version"),
-    pytest.param({"out": ""}, id="no dates at all"),
-    pytest.param({"out": json.dumps({"1.2.3": "soon"})}, id="a date that names no time"),
+    pytest.param({"out": ""}, id="no answer at all"),
+    pytest.param({"out": json.dumps(["1.2.2", "1.2.3"])}, id="a list of versions with no dates"),
+    pytest.param({"out": json.dumps({"time": {"1.2.3": "soon"}, "versions": ["1.2.2", "1.2.3"]})}, id="a date that names no time"),
 ])
 def test_a_version_the_registry_cannot_date_passes_with_a_warning(tmp_path, answer):
     _refresh(tmp_path, {"left": "1.2.3"}, {"left": "1.2.2"})
@@ -270,6 +320,20 @@ def test_a_version_the_registry_cannot_date_passes_with_a_warning(tmp_path, answ
     run = _act(tmp_path)
     assert (run.returncode, run.stdout) == (0, "::warning::package-lock.json: left 1.2.3 -> 1.2.2. The registry gives no date for 1.2.3, "
                                                "so the guard does not judge this one.\n")
+
+
+def test_a_version_the_registry_no_longer_has_passes_with_a_notice(tmp_path):
+    _refresh(tmp_path, {"left": "1.2.3"}, {"left": "1.2.2"})
+    _published(tmp_path, "left", {"1.2.2": OLD, "1.2.3": YOUNG}, gone=["1.2.3"])
+    run = _act(tmp_path)
+    assert (run.returncode, run.stdout) == (0, "::notice::package-lock.json: left 1.2.3 -> 1.2.2. The registry no longer has 1.2.3, "
+                                               "so the guard does not judge this one.\n")
+
+
+def test_an_answer_with_no_list_of_versions_is_judged_by_the_date(tmp_path):
+    _refresh(tmp_path, {"left": "1.2.3"}, {"left": "1.2.2"})
+    _published(tmp_path, "left", out=json.dumps({"time": {"1.2.3": YOUNG.strftime("%Y-%m-%dT%H:%M:%S.000Z")}, "versions": "1.2.2"}))
+    assert _act(tmp_path).stdout.splitlines()[1:] == [STOPPED.format(1, 3)]
 
 
 @pytest.mark.parametrize("answer,reason", [
