@@ -50,11 +50,11 @@ jobs:
             done
             return 1
           }
-          # One write. `refused` holds why GitHub did not take it, and is empty when it did.
+          # One write: its `answer`, or in `refused` why GitHub did not take it.
           write() {
-            if refused=$(timeout 30 gh api "$@" 2>&1); then refused=""; return 0; fi
+            if answer=$(timeout 30 gh api "$@" 2>&1); then refused=""; return 0; fi
             # gh prints GitHub's answer, then its own line with the reason.
-            refused=${refused##*gh: }
+            refused=${answer##*gh: }
             refused=${refused:-no answer within 30 seconds}
             return 1
           }
@@ -82,32 +82,25 @@ jobs:
             exit 0
           fi
 
-          # A merge brings a revert along, and takes the reverted work out of the work branch if it is there.
-          if ! reverts=$(asked --paginate "${repo}/compare/${WORK}...${GITHUB_SHA}?per_page=100" \
-            --jq '.commits[].commit.message | select((split("\n")[0] | test("\\brevert(s|ed)?\\b"; "i")) or contains("This reverts commit")) | split("\n")[0]'); then
-            stop "Could not compare ${WORK} with ${tag}, so ${WORK} did not get it. Re-run this job."
-          fi
-          if [ -n "$reverts" ]; then
-            stop "${tag} is not in ${WORK}, which is unchanged: ${BASE} has a revert that ${WORK} lacks (${reverts%%$'\n'*}), and merging it can take work out of ${WORK}. Merge ${BASE} into ${WORK} by hand. If ${WORK} must keep that work, revert the revert there."
-          fi
-
           branch="merge-back/${tag}"
           title="chore: merge ${BASE} into ${WORK} after ${tag}"
-          body="Brings ${tag} into \`${WORK}\`, which got new commits since it was promoted."
-          body+=$'\n\n'"If this clashes: **Resolve conflicts** here changes this pull request's branch alone. Then use **Create a merge commit**, never squash."
+          body="Brings ${tag} into \`${WORK}\`."
+          body+=$'\n\n'"Still open after the release run? Then it waits for you, and that run says why. **Resolve conflicts** here, or put back on this branch what it takes out of \`${WORK}\`. Merge it with **Create a merge commit**, never squash."
           pr=""
           # From a branch of its own: "Resolve conflicts" and "Update branch" write to the head branch, which must never be the default one.
           open_pr() {
+            refused="the pull requests could not be read"
             pr=$(asked "${repo}/pulls?state=open&base=${WORK}&head=${GITHUB_REPOSITORY_OWNER}:${branch}" --jq '.[0].number // empty') || return 1
             [ -z "$pr" ] || return 0
             # Refused when an earlier run made the branch; the pull request then opens from that one.
-            timeout 30 gh api -X POST "${repo}/git/refs" -f ref="refs/heads/${branch}" -f sha="$GITHUB_SHA" >/dev/null || true
-            pr=$(timeout 30 gh api -X POST "${repo}/pulls" -f title="$title" -f head="$branch" -f base="$WORK" -f body="$body" --jq .number)
+            write -X POST "${repo}/git/refs" -f ref="refs/heads/${branch}" -f sha="$GITHUB_SHA" || true
+            write -X POST "${repo}/pulls" -f title="$title" -f head="$branch" -f base="$WORK" -f body="$body" --jq .number || return 1
+            pr=$answer
           }
           merge_pr() {
             local head state runs run
-            refused="the pull request could not be opened or read"
             open_pr || return 1
+            refused="#${pr} could not be read"
             head=$(asked "${repo}/pulls/${pr}" --jq .head.sha) || return 1
             if write -X PUT "${repo}/pulls/${pr}/merge" -f merge_method=merge -f sha="$head"; then
               # The repository may delete merged branches by itself. One left here would hide a later commit of the same release.
@@ -118,7 +111,9 @@ jobs:
             case $state in
               dirty) stop "${tag} is not in ${WORK}: the two change the same lines. ${WORK} is unchanged. Resolve the conflicts in #${pr}, then merge it with a merge commit." ;;
               # Only where the work branch wants its pull requests up to date.
-              behind) write -X PUT "${repo}/pulls/${pr}/update-branch" -f expected_head_sha="$head" || return 1 ;;
+              behind)
+                write -X PUT "${repo}/pulls/${pr}/update-branch" -f expected_head_sha="$head" || return 1
+                refused="#${pr} was behind ${WORK} and gets its commits" ;;
             esac
             # The release commit has its checks from the push to the default branch. An updated head has none until its waiting runs are approved.
             [ "$head" != "$GITHUB_SHA" ] || return 1
@@ -131,16 +126,29 @@ jobs:
             return 1
           }
 
+          # A commit made by hand on the default branch, such as a revert, can take work out of the work branch, so a person merges it.
+          if ! own=$(asked --paginate "${repo}/compare/${WORK}...${GITHUB_SHA}?per_page=100" \
+            --jq '.commits[] | select((.parents | length) == 1 and (.author.login | IN("github-actions[bot]", "renovate[bot]") | not)) | .commit.message | split("\n")[0]'); then
+            stop "Could not compare ${WORK} with ${tag}, so ${WORK} did not get it. Re-run this job."
+          fi
+          if [ -n "$own" ]; then
+            why="${tag} is not in ${WORK}, which is unchanged: ${BASE} has a commit that did not come from ${WORK} (${own%%$'\n'*})."
+            open_pr || stop "${why} The pull request for it could not be opened (${refused}). Re-run this job."
+            stop "${why} Check in #${pr} that it takes nothing out of ${WORK}, then merge it with a merge commit."
+          fi
+
           # A required check that still runs refuses either way in, so each pass reads the branches again.
           # Only the comparison says that the release is there, also after a move or a merge that GitHub accepted.
           landed="" refused=""
-          for pass in $(seq 1 60); do
+          for pass in $(seq 1 61); do
             [ -z "$refused" ] || sleep 30
             if ! state=$(asked "${repo}/compare/${WORK}...${GITHUB_SHA}" --jq .status); then
               stop "Could not compare ${WORK} with ${tag}, so ${WORK} may not have it. Re-run this job."
             fi
+            if [ "$state" = identical ] || [ "$state" = behind ]; then landed=yes; break; fi
+            # The last pass only reads what the one before it did.
+            [ "$pass" -le 60 ] || break
             case $state in
-              identical | behind) landed=yes; break ;;
               # force=false: GitHub refuses a move that would drop a commit of the work branch.
               ahead) write -X PATCH "${repo}/git/refs/heads/${WORK}" -f sha="$GITHUB_SHA" -F force=false || true ;;
               diverged) merge_pr || true ;;
