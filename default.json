@@ -9,8 +9,7 @@
     "schedule:weekends",
     "group:allNonMajor",
     "customManagers:dockerfileVersions",
-    "customManagers:githubActionsVersions",
-    "helpers:pinGitHubActionDigestsToSemver"
+    "customManagers:githubActionsVersions"
   ],
   "timezone": "America/Los_Angeles",
   "labels": ["dependencies"],
@@ -42,7 +41,7 @@
   },
   "packageRules": [
     {
-      "description": "Auto-merge minor + patch + pin updates after CI passes (minors added 2026-07-21 once required status checks landed fleet-wide). Some new versions wait first, by the rules below. Digest bumps have their own rules below: in workflow files after a 7-day release age (an action by hand behind a full version tag, never behind a major tag), Dockerfile bases after a 3-day release age, docker-compose immediately.",
+      "description": "Auto-merge minor + patch + pin updates after CI passes (minors added 2026-07-21 once required status checks landed fleet-wide). Some new versions wait first, by the rules below. Digest bumps have their own rules below: GitHub Actions after a 7-day release age (by hand behind a full version tag or a major tag), Dockerfile bases after a 3-day release age, docker-compose immediately.",
       "matchUpdateTypes": ["minor", "patch", "pin"],
       "automerge": true,
       "automergeType": "pr",
@@ -73,7 +72,7 @@
       "platformAutomerge": true
     },
     {
-      "description": "Auto-merge digest bumps in workflow files after 7 days, held at the lookup as above. An image ages as a Dockerfile base does. An action or a reusable workflow has its own rules below: behind a full version tag the bump is merged by hand, behind a major tag it is off, and a chodeus-ops pin is never touched.",
+      "description": "Auto-merge digest bumps in workflow files after 7 days, held at the lookup as above. An image ages as a Dockerfile base does; an action ages by the newest version behind its pinned tag, so a tag that is moved with no new version behind it can pass at once. Rules below exclude chodeus-ops, and a digest bump behind a full version tag or a major tag, which is merged by hand.",
       "matchManagers": ["github-actions"],
       "matchUpdateTypes": ["digest"],
       "minimumReleaseAge": "7 days",
@@ -91,12 +90,25 @@
       "prBodyNotes": ["A version tag now points to another commit than the pinned one. Compare the two commits before merging."]
     },
     {
-      "description": "A pin behind a major tag (# v7) is read as v7.0.0 and moves to a newer full version (# v7.0.1) as a version update, 7 days after that release by the rule below. Its own digest bump is off: the wait would be measured from v7.0.0, not from the commit the tag now points to.",
+      "description": "A pin behind a major tag (# v7) is read as v7.0.0, so a newer full version (# v7.0.1) reaches it as a version update, minor and patch in one, by the 7-day rule below. replace reads the pin as written where the action has no v7.0.0 tag. A reference with no pin keeps the default reading, so the pin rule still pins it.",
+      "matchManagers": ["github-actions"],
+      "matchDepTypes": ["action", "workflow"],
+      "matchCurrentValue": "/^v?\\d+$/",
+      "matchJsonata": ["$exists(currentDigest)"],
+      "versioning": "regex:^v?(?<major>\\d+)(\\.(?<minor>\\d+)\\.(?<patch>\\d+))?$",
+      "extractVersion": "^(?<version>v?\\d+\\.\\d+\\.\\d+)$",
+      "rangeStrategy": "replace",
+      "separateMinorPatch": false
+    },
+    {
+      "description": "Such a pin's digest bump is dropped while a version update of the same pin is in its branch. Alone, when the action has no full version tags or its major has no newer release that is 7 days old, it does not wait and is merged by hand.",
       "matchManagers": ["github-actions"],
       "matchDepTypes": ["action", "workflow"],
       "matchUpdateTypes": ["digest"],
       "matchCurrentValue": "/^v?\\d+$/",
-      "enabled": false
+      "minimumReleaseAge": null,
+      "automerge": false,
+      "prBodyNotes": ["A major tag now points to another commit than the pinned one. No full version replaces this bump, so it did not wait 7 days. Compare the two commits before merging."]
     },
     {
       "description": "A new version from GitHub (an action, a reusable workflow, or a release or tag that a workflow input or a regex manager pins) is offered once it is 7 days old. A tag is as old as the date in its commit or tag object, which its pusher writes, unless its GitHub release was published later: a back-dated tag with no release does not wait. Not setup-node's and setup-python's versions, which move with their images, nor a chodeus release, nor the Unraid versions the plugins test against.",
