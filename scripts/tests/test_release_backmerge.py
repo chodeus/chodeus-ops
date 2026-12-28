@@ -44,7 +44,8 @@ def head(name): return git("rev-parse", "-q", "--verify", f"refs/heads/{{name}}"
 def inside(old, new): return git("merge-base", "--is-ancestor", old, new, ok=(0, 1)) is not None
 def save(): (home / "state.json").write_text(json.dumps(state))
 def refuse(text):
-    print(json.dumps({{"message": text}}) + f"gh: {{text}} (HTTP 422)", file=sys.stderr)
+    print(json.dumps({{"message": text}}), end="", flush=True)
+    print(f"gh: {{text}} (HTTP 422)", file=sys.stderr)
     save(); sys.exit(1)
 def answer(data=None):
     save()
@@ -192,7 +193,7 @@ class Hub:
         env = {**os.environ, **{name: given[value] for name, value in STEP["env"].items()}, "GITHUB_REPOSITORY": "o/r",
                "GITHUB_REPOSITORY_OWNER": "o", "GITHUB_SHA": commit or self.release, "GITHUB_OUTPUT": str(self.dir / "output"),
                "GITHUB_EVENT_NAME": event, "GITHUB_REF": f"refs/heads/{branch}"}
-        done = subprocess.run(["bash", "-c", STEP["run"]], env=env, capture_output=True, text=True, check=False)
+        done = subprocess.run(["bash", "-c", STEP["run"]], env=env, capture_output=True, text=True, check=False, timeout=300)
         self.said = done.stdout + done.stderr
         lines = {name: (self.dir / name).read_text().splitlines() if (self.dir / name).exists() else [] for name in ("calls", "sleeps", "output")}
         self.sleeps = lines["sleeps"]

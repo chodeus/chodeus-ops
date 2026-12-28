@@ -1,9 +1,7 @@
 name: Reusable — release merge-back
 
-# For a repository whose work branch is promoted to its default branch before each release: brings the release back into the work branch.
-# It only ever adds commits there. What release-please or Renovate committed to the default branch goes in by itself; a commit by anybody else waits in a pull request.
-# Call it on each push to the default branch, after the job that publishes the image.
-# The work branch must take a push without a pull request, and each check it requires must run on every push to the default branch.
+# For a repository whose work branch is promoted to its default branch before each release: brings the release back into the work branch, which only ever gains commits.
+# Call it on each push to the default branch, after the image build. The work branch must take a direct push, and each check it requires must run on every push to the default branch.
 
 on:
   workflow_call:
@@ -15,7 +13,7 @@ on:
         default: 'nightly'
     outputs:
       stopped:
-        description: 'Why the job stopped, for the failure post of the caller. Empty when it did not stop by itself.'
+        description: 'Why the job stopped, for the failure post of the caller: a clash, a commit on the default branch that neither release-please nor Renovate made, or a refusal. Empty when it did not stop by itself.'
         value: ${{ jobs.merge.outputs.stopped }}
 
 permissions: {}
