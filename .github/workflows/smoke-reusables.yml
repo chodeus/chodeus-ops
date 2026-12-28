@@ -18,6 +18,7 @@ on:
       - '.github/workflows/notify-discord.yml'
       - '.github/workflows/smoke-reusables.yml'
       - '.github/workflows/docker-build.yml'
+      - '.github/workflows/release-backmerge.yml'
       - '.github/workflows/release-guard.yml'
       - '.github/actions/release-line/**'
       - 'scripts/tests/fixtures/healthcheck/**'
@@ -193,6 +194,15 @@ jobs:
       statuses: write
     uses: ./.github/workflows/release-guard.yml
 
+  # This repository has no release tag, so the real `gh` finds none at this commit and the job ends before its first write.
+  smoke-release-backmerge:
+    name: release-backmerge (no release tag)
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    uses: ./.github/workflows/release-backmerge.yml
+
   # The one check to require on main. A new job above joins `needs`, or the gate never sees it (test_smoke_gate.py).
   smoke:
     name: smoke
@@ -208,6 +218,7 @@ jobs:
       - smoke-docker-build-ref
       - smoke-release-line
       - smoke-release-guard
+      - smoke-release-backmerge
     permissions: {}
     runs-on: ubuntu-latest
     steps:

@@ -1,0 +1,184 @@
+name: Reusable — release merge-back
+
+# For a repository whose work branch is promoted to its default branch before each release: brings the release back into the work branch, which only ever gains commits.
+# Call it on each push to the default branch, after the image build. The work branch must take a direct push, and each check it requires must run on every push to the default branch.
+
+on:
+  workflow_call:
+    inputs:
+      work_branch:
+        description: 'The branch that gets the release. A run whose commit no release tag names changes nothing.'
+        required: false
+        type: string
+        default: 'nightly'
+    outputs:
+      stopped:
+        description: 'Why the job stopped, for the failure post of the caller: a clash, a change made by hand on the default branch, or a refusal. Empty when it did not stop by itself.'
+        value: ${{ jobs.merge.outputs.stopped }}
+
+permissions: {}
+
+jobs:
+  merge:
+    # contents: reads the history and moves the work branch. pull-requests: the merge when both branches have new commits. actions: approves that pull request's runs and starts the build.
+    permissions:
+      contents: write
+      pull-requests: write
+      actions: write
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    outputs:
+      stopped: ${{ steps.merge.outputs.stopped }}
+    steps:
+      # The whole history, for the merges in it. Nothing of it is run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Bring the release into the work branch
+        id: merge
+        env:
+          GH_TOKEN: ${{ github.token }}
+          BASE: ${{ github.event.repository.default_branch }}
+          WORK: ${{ inputs.work_branch }}
+          WORKFLOW_REF: ${{ github.workflow_ref }}
+        run: |
+          set -euo pipefail
+          repo="repos/${GITHUB_REPOSITORY}"
+          # gh api within 30 seconds, tried three times: a busy answer passes in seconds.
+          asked() {
+            local try out
+            for try in 1 2 3; do
+              if out=$(timeout 30 gh api "$@"); then printf '%s\n' "$out"; return 0; fi
+              [ "$try" -eq 3 ] || sleep 5
+            done
+            return 1
+          }
+          # One write: its `answer`, or in `refused` why GitHub did not take it.
+          write() {
+            if answer=$(timeout 30 gh api "$@" 2>&1); then refused=""; return 0; fi
+            # gh prints GitHub's answer, then its own line with the reason.
+            refused=${answer##*gh: }
+            refused=${refused:-no answer within 30 seconds}
+            return 1
+          }
+          # On one line: GitHub's reason can have several, and an output takes one.
+          stop() {
+            local said=${1//$'\n'/ }
+            echo "::error::${said}"
+            echo "stopped=${said}" >> "$GITHUB_OUTPUT"
+            exit 1
+          }
+
+          # The release job tagged this commit earlier in the run. State, not that job's output: a re-run of all jobs cuts no release.
+          if ! tags=$(asked --paginate "${repo}/git/matching-refs/tags/v" --jq ".[] | select(.object.sha == \"${GITHUB_SHA}\") | .ref"); then
+            stop "Could not read the release tags, so ${WORK} did not get this commit. Re-run this job."
+          fi
+          tag=${tags%%$'\n'*}
+          tag=${tag#refs/tags/}
+          if [ -z "$tag" ]; then
+            echo "No release tag names this commit, so there is nothing to bring into ${WORK}."
+            exit 0
+          fi
+          # The build started below can run on this same commit, and would start itself again.
+          if [ "$GITHUB_EVENT_NAME" != push ] || [ "$GITHUB_REF" != "refs/heads/${BASE}" ]; then
+            echo "This run is no push to ${BASE}, so it brings nothing into ${WORK}."
+            exit 0
+          fi
+
+          branch="merge-back/${tag}-${GITHUB_SHA::7}"
+          title="chore: merge ${BASE} into ${WORK} after ${tag}"
+          body="Brings ${tag} into \`${WORK}\`."
+          body+=$'\n\n'"Still open after the release run? Then it waits for you, and that run says why. **Resolve conflicts** here, or put back on this branch what it takes out of \`${WORK}\`. Merge it with **Create a merge commit**, never squash."
+          pr=""
+          # From a branch of its own: "Resolve conflicts" and "Update branch" write to the head branch, which must never be the default one.
+          open_pr() {
+            refused="the pull requests could not be read"
+            pr=$(asked "${repo}/pulls?state=open&base=${WORK}&head=${GITHUB_REPOSITORY_OWNER}:${branch}" --jq '.[0].number // empty') || return 1
+            [ -z "$pr" ] || return 0
+            # Refused when an earlier run made the branch; the pull request then opens from that one.
+            write -X POST "${repo}/git/refs" -f ref="refs/heads/${branch}" -f sha="$GITHUB_SHA" || true
+            write -X POST "${repo}/pulls" -f title="$title" -f head="$branch" -f base="$WORK" -f body="$body" --jq .number || return 1
+            pr=$answer
+          }
+          merge_pr() {
+            local head state runs run
+            open_pr || return 1
+            refused="#${pr} could not be read"
+            head=$(asked "${repo}/pulls/${pr}" --jq .head.sha) || return 1
+            if write -X PUT "${repo}/pulls/${pr}/merge" -f merge_method=merge -f sha="$head"; then
+              # The repository may delete merged branches by itself.
+              timeout 30 gh api -X DELETE "${repo}/git/refs/heads/${branch}" >/dev/null 2>&1 || true
+              return 0
+            fi
+            state=$(asked "${repo}/pulls/${pr}" --jq .mergeable_state) || return 1
+            case $state in
+              dirty) stop "${tag} is not in ${WORK}: the two change the same lines. ${WORK} is unchanged. Resolve the conflicts in #${pr}, then merge it with a merge commit." ;;
+              # Only where the work branch wants its pull requests up to date.
+              behind)
+                write -X PUT "${repo}/pulls/${pr}/update-branch" -f expected_head_sha="$head" || return 1
+                refused="#${pr} was behind ${WORK} and gets its commits" ;;
+            esac
+            # The release commit has its checks from the push to the default branch. An updated head has none until its waiting runs are approved.
+            [ "$head" != "$GITHUB_SHA" ] || return 1
+            # This repository's runs only: a fork's pull request can share the commit, and its approval stays a human's.
+            runs=$(asked "${repo}/actions/runs?head_sha=${head}&status=action_required&event=pull_request" \
+              --jq ".workflow_runs[] | select(.head_repository.full_name == \"${GITHUB_REPOSITORY}\") | .id") || return 1
+            for run in $runs; do
+              timeout 30 gh api -X POST "${repo}/actions/runs/${run}/approve" >/dev/null || true
+            done
+            return 1
+          }
+
+          # What a person did on the default branch, such as a revert, can take work out of the work branch, so a person merges it.
+          # That is any commit but the bots', and a merge whose content is not what git makes of its two sides: a clean promotion passes.
+          if ! commits=$(asked --paginate "${repo}/compare/${WORK}...${GITHUB_SHA}?per_page=100" \
+            --jq '.commits[] | "\(.sha) \(.parents | length) \(.author.login) \(.commit.tree.sha) \(.commit.message | split("\n")[0] // "")"'); then
+            stop "Could not compare ${WORK} with ${tag}, so ${WORK} did not get it. Re-run this job."
+          fi
+          own=""
+          while read -r sha parents by tree subject; do
+            case "${parents} ${by}" in
+              " " | "1 github-actions[bot]" | "1 renovate[bot]") continue ;;
+              2\ *) [ "$(git merge-tree --write-tree "${sha}^1" "${sha}^2" | head -n 1)" != "$tree" ] || continue ;;
+            esac
+            own=${subject:-$sha}
+            break
+          done <<< "$commits"
+          if [ -n "$own" ]; then
+            why="${tag} is not in ${WORK}, which is unchanged: ${BASE} has a change made by hand (${own})."
+            open_pr || stop "${why} The pull request for it could not be opened (${refused}). Re-run this job."
+            stop "${why} Check in #${pr} that it takes nothing out of ${WORK}, then merge it with a merge commit."
+          fi
+
+          # A required check that still runs refuses either way in, so each pass reads the branches again.
+          # Only the comparison says that the release is there, also after a move or a merge that GitHub accepted.
+          landed="" refused=""
+          for pass in $(seq 1 61); do
+            [ -z "$refused" ] || sleep 30
+            if ! state=$(asked "${repo}/compare/${WORK}...${GITHUB_SHA}" --jq .status); then
+              stop "Could not compare ${WORK} with ${tag}, so ${WORK} may not have it. Re-run this job."
+            fi
+            if [ "$state" = identical ] || [ "$state" = behind ]; then landed=yes; break; fi
+            # The last pass only reads what the one before it did.
+            [ "$pass" -le 60 ] || break
+            case $state in
+              # force=false: GitHub refuses a move that would drop a commit of the work branch.
+              ahead) write -X PATCH "${repo}/git/refs/heads/${WORK}" -f sha="$GITHUB_SHA" -F force=false || true ;;
+              diverged) merge_pr || true ;;
+            esac
+            [ -z "$refused" ] || echo "Pass ${pass}: ${refused}"
+          done
+          if [ -z "$landed" ]; then
+            stop "${tag} is not in ${WORK}, which is unchanged: GitHub refused it for 30 minutes (${refused}). Re-run this job."
+          fi
+          echo "${WORK} has ${tag}."
+
+          # A push made with the job token starts no workflow, so the work branch's image is built from here.
+          workflow=${WORKFLOW_REF%@*}
+          workflow=${workflow##*/}
+          if ! asked -X POST "${repo}/actions/workflows/${workflow}/dispatches" -f ref="$WORK" >/dev/null; then
+            stop "${WORK} has ${tag}, but its image build did not start. Re-run this job."
+          fi
+          echo "Started ${workflow} on ${WORK}."
