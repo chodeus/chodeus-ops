@@ -35,9 +35,9 @@ reviews:
         - Must stay in lockstep with the reusable workflow they call. An input added, renamed or made required upstream has to appear here, or every repo that copies this template breaks on its next run.
         - Keep the `uses:` reference pinned the way callers should pin it; the template is the example people follow, so a sloppy ref here propagates.
         - Grant the caller only the permissions the reusable workflow actually needs.
-    - path: "scripts/{digest,dependency_report,cross_repo_audit,renovate_dashboard,active_repos}.py"
+    - path: "scripts/{digest,dependency_report,cross_repo_audit,renovate_dashboard,active_repos,unreleased}.py"
       instructions: |-
-        Cross-repo reporting scripts (digest, dependency report, audit, renovate dashboard) and the repo list they share:
+        Cross-repo reporting scripts (digest, dependency report, audit, renovate dashboard, unreleased changes) and the repo list they share:
         - They authenticate to the GitHub API: never log, print or embed a token, and never place one in a URL — an HTTP client exception carries the full request URL into the traceback.
         - Distinguish a genuine empty result from a failed call. An API error, rate-limit or 5xx must not be reported as "no findings" — that turns a broken audit into a clean-looking report, which is worse than no report.
         - Handle pagination explicitly; a first-page-only read silently under-reports across dozens of repos.

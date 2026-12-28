@@ -69,7 +69,7 @@ on:
         type: string
         default: ''
       ref:
-        description: 'Full commit id to build in place of the commit of the run: the release that latest holds. A branch or tag name is refused, because it can move between the checkouts of the jobs. The build gets latest (see that input) and the release_version tags, and no tag from the run (its branch, pr-N, pushed version tag, sha-). The build of the branch then needs latest false.'
+        description: 'Full commit id to build in place of the commit of the run: the release that latest holds. A branch or tag name is refused, because it can move between the checkouts of the jobs. The build gets latest (see that input), latest_alias with it, and the release_version tags, and no tag from the run (its branch, pr-N, pushed version tag, sha-). The build of the branch then needs latest false.'
         required: false
         type: string
         default: ''
@@ -78,6 +78,16 @@ on:
         required: false
         type: string
         default: 'auto'
+      default_branch_tag:
+        description: "The tag that a build of the default branch gets in place of the name of that branch: nightly, where latest is the newest release. Empty: the name of the branch. A build of any other branch, of a pull request or with ref does not take it."
+        required: false
+        type: string
+        default: ''
+      latest_alias:
+        description: 'A second name of latest: the build that takes latest takes this tag too. For the name of the default branch, where that branch has default_branch_tag. Empty: none.'
+        required: false
+        type: string
+        default: ''
       smoke_healthcheck:
         description: 'Start each scanned image and wait for its own HEALTHCHECK to report healthy before anything is pushed. The image must define one; an image without a HEALTHCHECK fails the leg rather than passing by default.'
         required: false
@@ -110,6 +120,8 @@ env:
   # The image in the registry that a job runs for itself (its `services`): a leg's build goes there, and `publish` or `assemble` reads it there.
   # The port is above the range that Linux gives out by default, which Docker takes its random ports from.
   SCANNED: localhost:61500/scan
+  # The metadata rule for the tag of a branch, for `Compute labels` and `Decide the tags`. 600 is the priority of the rule it replaces: the image's version label takes the first.
+  BRANCH_RULE: ${{ inputs.default_branch_tag != '' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) && format('type=raw,value={0},priority=600', inputs.default_branch_tag) || 'type=ref,event=branch' }}
 
 jobs:
   # Single owner of what this invocation publishes: the image, one leg per platform with the id that keys its cache scope
@@ -147,6 +159,8 @@ jobs:
           TARGET: ${{ inputs.target }}
           BUILT_REF: ${{ inputs.ref }}
           LATEST: ${{ inputs.latest }}
+          DEFAULT_BRANCH_TAG: ${{ inputs.default_branch_tag }}
+          LATEST_ALIAS: ${{ inputs.latest_alias }}
           RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
           set -euo pipefail
@@ -154,6 +168,13 @@ jobs:
             auto|true|false) ;;
             *) echo "::error::latest must be 'auto', 'true' or 'false', got '${LATEST}'."; exit 1 ;;
           esac
+          # Each goes into a metadata rule as it is, where a comma would start another setting. latest has its own input.
+          for name in "$DEFAULT_BRANCH_TAG" "$LATEST_ALIAS"; do
+            if [ -n "$name" ] && { [ "$name" = latest ] || [[ ! "$name" =~ ^[A-Za-z0-9_][A-Za-z0-9_.-]*$ ]]; }; then
+              echo "::error::default_branch_tag and latest_alias each take a tag name, and not latest: got '${name}'."
+              exit 1
+            fi
+          done
           # A name can move between the checkouts of the jobs: the platforms of one image would then be of different commits.
           if [ -n "$BUILT_REF" ] && [[ ! "$BUILT_REF" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::ref must be a full commit id, got '${BUILT_REF}'."
@@ -258,7 +279,7 @@ jobs:
           echo "version=${RELEASE_VERSION}" >> "$GITHUB_OUTPUT"
 
       # Made before any build, so that a build can carry them. `tags` only sets the `version` label, and tag_suffix ends it. With ref: the release version,
-      # else latest. With none: the version of the release or of the run's tag, else its branch or pr-N, else latest if the caller gives true, else sha-.
+      # else latest. With none: the version of the release or of the run's tag, else the tag of its branch or pr-N, else latest if the caller gives true, else sha-.
       - name: Compute labels
         id: labels
         uses: docker/metadata-action@dc802804100637a589fabce1cb79ff13a1411302 # v6.2.0
@@ -270,7 +291,7 @@ jobs:
           labels: org.opencontainers.image.revision=${{ steps.commit.outputs.built }}
           # The rules of `Decide the tags`, without what that step asks origin and the guard: the label can name a tag that the build does not get.
           tags: |
-            type=ref,event=branch,enable=${{ inputs.ref == '' }}
+            ${{ env.BRANCH_RULE }},enable=${{ inputs.ref == '' }}
             type=ref,event=pr,enable=${{ inputs.ref == '' }}
             type=semver,pattern={{version}},enable=${{ inputs.ref == '' }}
             type=sha,prefix=sha-,format=short,enable=${{ inputs.ref == '' }}
@@ -566,8 +587,8 @@ jobs:
         if: ${{ failure() && steps.guard.outcome == 'failure' }}
         run: echo "::error::The guard gave no answer (its own error is above), so nothing was published. If the registry did not answer, run the job again. A caller that gives latest 'true' publishes without the guard."
 
-      # For a build of the run's own commit, inside the publish queue: a newer commit's build has already published
-      # or waits for this one, so once the branch has moved past this commit its branch tag and latest are that build's.
+      # Inside the publish queue, a newer commit's build has already published or waits for this one: a build of the run's own commit that the branch
+      # has moved past leaves the branch tag and latest to it. So the caller builds every push to the branch, with no path filter: a push without a build, made during this one, leaves the tag old.
       - name: Decide the tags
         id: decide
         env:
@@ -575,6 +596,7 @@ jobs:
           SHA: ${{ github.sha }}
           BUILT_REF: ${{ inputs.ref }}
           LATEST: ${{ inputs.latest }}
+          LATEST_ALIAS: ${{ inputs.latest_alias }}
           GUARD: ${{ steps.guard.outputs.latest }}
           RELEASE_VERSION: ${{ needs.plan.outputs.version }}
           ASKED_VERSION: ${{ inputs.release_version }}
@@ -649,12 +671,13 @@ jobs:
           {
             echo "tagged=$tagged"
             echo 'rules<<EOF'
-            echo "type=ref,event=branch,enable=${of_run}"
+            echo "${BRANCH_RULE},enable=${of_run}"
             echo "type=ref,event=pr,enable=${of_run}"
             echo "type=semver,pattern={{version}},enable=${of_run}"
             echo "type=semver,pattern={{major}}.{{minor}},enable=${run_minor}"
             echo "type=sha,prefix=sha-,format=short,enable=${sha_tag}"
             echo "type=raw,value=latest,enable=${latest}"
+            [ -z "$LATEST_ALIAS" ] || echo "type=raw,value=${LATEST_ALIAS},enable=${latest}"
             echo "type=semver,pattern={{version}},value=${RELEASE_VERSION},enable=${released}"
             echo "type=semver,pattern={{major}}.{{minor}},value=${RELEASE_VERSION},enable=${released_minor}"
             echo 'EOF'
