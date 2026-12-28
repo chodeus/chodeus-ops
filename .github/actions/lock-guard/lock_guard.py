@@ -68,6 +68,21 @@ def lowered(before: dict[str, dict[str, set[str]]], after: dict[str, dict[str, s
     return found
 
 
+def dated(body: object) -> tuple[dict, list | None] | None:
+    """The dates and the versions in what `npm view <name> time versions --json` printed when it passed, or None for an answer that is not known."""
+    # npm 12 puts the map in a list of one.
+    if isinstance(body, list) and len(body) == 1 and isinstance(body[0], dict):
+        body = body[0]
+    # npm prints a map of the two fields only when the registry gives both.
+    if isinstance(body, dict) and isinstance(body.get("time"), dict):
+        held = body.get("versions")
+        return body["time"], held if isinstance(held, list) else None
+    # With no dates it prints the list of versions alone.
+    if isinstance(body, list) and all(isinstance(version, str) for version in body):
+        return {}, None
+    return None
+
+
 def published(name: str) -> tuple[dict, list | None]:
     """What the registry says of a package: when each version was published, and the versions it still has (None: it does not say)."""
     done = run("npm", "view", name, "time", "versions", "--json")
@@ -76,18 +91,11 @@ def published(name: str) -> tuple[dict, list | None]:
     except ValueError:
         body = None
     if done.returncode == 0:
-        # npm 12 and later put the map in a list of one.
-        if isinstance(body, list) and len(body) == 1 and isinstance(body[0], dict):
-            body = body[0]
-        # npm prints a map of the two fields only when the registry gives both.
-        if isinstance(body, dict) and isinstance(body.get("time"), dict):
-            held = body.get("versions")
-            return body["time"], held if isinstance(held, list) else None
-        # With no dates it prints the list of versions alone, and nothing when it has neither.
-        if not done.stdout.strip() or isinstance(body, list) and all(isinstance(version, str) for version in body):
-            return {}, None
-        raise Fail(f"npm printed an answer for {name} that the guard does not know, so it cannot judge this pull request: "
-                   f"{done.stdout.strip()[:200]}")
+        read = dated(body)
+        if read is None:
+            raise Fail(f"npm gave an answer for {name} that the guard does not know, so it cannot judge this pull request. "
+                       f"It printed: {done.stdout.strip()[:200] or 'nothing'}")
+        return read
     error = body.get("error") if isinstance(body, dict) else None
     if isinstance(error, dict) and error.get("code") == "E404":
         return {}, None

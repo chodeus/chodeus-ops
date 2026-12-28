@@ -94,7 +94,7 @@ def _refresh(tmp_path, before, after, **more):
 
 def _published(tmp_path, name, times=None, out=None, err="", code=0, gone=(), npm=11):
     """What `npm` answers for one package: the dates of `times` and those versions but the `gone` ones, or `out` and `err` with a code."""
-    # npm 12 and later print that map in a list of one.
+    # npm 12 prints that map in a list of one.
     stamps = {version: when.strftime("%Y-%m-%dT%H:%M:%S.000Z") for version, when in {"created": OLD, "modified": YOUNG, **(times or {})}.items()}
     known = {"time": stamps, "versions": [version for version in times or {} if version not in gone]}
     (tmp_path / "npm").mkdir(exist_ok=True)
@@ -313,7 +313,6 @@ def test_days_that_is_no_number_fails(tmp_path):
 @pytest.mark.parametrize("answer", [
     pytest.param({"out": UNKNOWN, "code": 1}, id="a package the registry does not have"),
     pytest.param({"times": {"1.2.2": OLD}}, id="no date for the version"),
-    pytest.param({"out": ""}, id="no answer at all"),
     pytest.param({"out": json.dumps(["1.2.2", "1.2.3"])}, id="a list of versions with no dates"),
     pytest.param({"out": json.dumps(["1.2.2"])}, id="a list of one version with no dates"),
     pytest.param({"times": {"1.2.2": OLD}, "npm": 12}, id="no date for the version, from npm 12"),
@@ -357,17 +356,19 @@ def test_a_date_that_cannot_be_read_fails_after_three_tries(tmp_path, monkeypatc
     assert said == [f"::notice::{stop} (the next try is in 5 seconds)", f"::notice::{stop} (the next try is in 15 seconds)", f"::error::{stop}"]
 
 
-@pytest.mark.parametrize("out", [
-    pytest.param(json.dumps({"left@1.2.3": {"time": {"1.2.3": "2031-05-10T04:00:00.000Z"}, "versions": ["1.2.3"]}}), id="a map with no dates of its own"),
-    pytest.param(json.dumps([{"time": {}, "versions": []}, {"time": {}, "versions": []}]), id="a list of two maps"),
-    pytest.param(json.dumps("1.2.3"), id="one text"),
-    pytest.param("synthetic words " * 20, id="words that are no JSON: the first 200 characters"),
+@pytest.mark.parametrize("out,shown", [
+    pytest.param(json.dumps({"left@1.2.3": {"time": {"1.2.3": "2031-05-10T04:00:00.000Z"}, "versions": ["1.2.3"]}}), None,
+                 id="a map with no dates of its own"),
+    pytest.param(json.dumps([{"time": {}, "versions": []}, {"time": {}, "versions": []}]), None, id="a list of two maps"),
+    pytest.param(json.dumps("1.2.3"), None, id="one text"),
+    pytest.param("synthetic words " * 20, ("synthetic words " * 20)[:200], id="words that are no JSON: the first 200 characters"),
+    pytest.param("", "nothing", id="no answer at all"),
 ])
-def test_an_answer_the_guard_does_not_know_fails_after_three_tries(tmp_path, monkeypatch, capsys, out):
+def test_an_answer_the_guard_does_not_know_fails_after_three_tries(tmp_path, monkeypatch, capsys, out, shown):
     _refresh(tmp_path, {"left": "1.2.3"}, {"left": "1.2.2"})
     _published(tmp_path, "left", out=out + "\n")
     code, said, pauses = _act_without_waiting(tmp_path, monkeypatch, capsys)
-    stop = f"npm printed an answer for left that the guard does not know, so it cannot judge this pull request: {out[:200]}"
+    stop = f"npm gave an answer for left that the guard does not know, so it cannot judge this pull request. It printed: {shown or out}"
     assert (code, pauses, _calls(tmp_path)) == (1, [5, 15], ["left"] * 3)
     assert said == [f"::notice::{stop} (the next try is in 5 seconds)", f"::notice::{stop} (the next try is in 15 seconds)", f"::error::{stop}"]
 
