@@ -140,10 +140,16 @@
       "automerge": false
     },
     {
-      "description": "engines (node, npm, pnpm) and requires-python state the oldest supported engine, tool or Python and are raised on purpose; replace leaves a >= range alone while new versions satisfy it.",
-      "matchManagers": ["npm", "pep621"],
-      "matchDepTypes": ["engines", "requires-python"],
+      "description": "engines states the oldest supported engine or tool (node, npm, pnpm) and is raised on purpose; replace leaves a >= range alone while new versions satisfy it.",
+      "matchManagers": ["npm"],
+      "matchDepTypes": ["engines"],
       "rangeStrategy": "replace"
+    },
+    {
+      "description": "requires-python states the Python versions a project supports and is changed by hand. No update at all: replace still moves the lower bound of a range that has an upper one.",
+      "matchManagers": ["pep621"],
+      "matchDepTypes": ["requires-python"],
+      "enabled": false
     },
     {
       "description": "Pin all GitHub Actions to SHAs",
