@@ -76,9 +76,18 @@ def published(name: str) -> tuple[dict, list | None]:
     except ValueError:
         body = None
     if done.returncode == 0:
+        # npm 12 and later put the map in a list of one.
+        if isinstance(body, list) and len(body) == 1 and isinstance(body[0], dict):
+            body = body[0]
         # npm prints a map of the two fields only when the registry gives both.
-        times, held = (body.get("time"), body.get("versions")) if isinstance(body, dict) else (None, None)
-        return times if isinstance(times, dict) else {}, held if isinstance(held, list) else None
+        if isinstance(body, dict) and isinstance(body.get("time"), dict):
+            held = body.get("versions")
+            return body["time"], held if isinstance(held, list) else None
+        # With no dates it prints the list of versions alone, and nothing when it has neither.
+        if not done.stdout.strip() or isinstance(body, list) and all(isinstance(version, str) for version in body):
+            return {}, None
+        raise Fail(f"npm printed an answer for {name} that the guard does not know, so it cannot judge this pull request: "
+                   f"{done.stdout.strip()[:200]}")
     error = body.get("error") if isinstance(body, dict) else None
     if isinstance(error, dict) and error.get("code") == "E404":
         return {}, None

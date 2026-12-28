@@ -92,12 +92,13 @@ def _refresh(tmp_path, before, after, **more):
     _pull(tmp_path, {LOCK: (before, after)}, **more)
 
 
-def _published(tmp_path, name, times=None, out=None, err="", code=0, gone=()):
+def _published(tmp_path, name, times=None, out=None, err="", code=0, gone=(), npm=11):
     """What `npm` answers for one package: the dates of `times` and those versions but the `gone` ones, or `out` and `err` with a code."""
+    # npm 12 and later print that map in a list of one.
     stamps = {version: when.strftime("%Y-%m-%dT%H:%M:%S.000Z") for version, when in {"created": OLD, "modified": YOUNG, **(times or {})}.items()}
     known = {"time": stamps, "versions": [version for version in times or {} if version not in gone]}
     (tmp_path / "npm").mkdir(exist_ok=True)
-    (tmp_path / "npm" / f"{name.replace('/', '%')}.out").write_text(json.dumps(known, indent=2) if out is None else out)
+    (tmp_path / "npm" / f"{name.replace('/', '%')}.out").write_text(json.dumps(known if npm < 12 else [known], indent=2) if out is None else out)
     (tmp_path / "npm" / f"{name.replace('/', '%')}.err").write_text(err)
     (tmp_path / "npm" / f"{name.replace('/', '%')}.code").write_text(str(code))
 
@@ -147,9 +148,10 @@ def _act_without_waiting(tmp_path, monkeypatch, capsys):
     return stop.value.code, capsys.readouterr().out.splitlines(), pauses
 
 
-def test_a_refresh_that_lowers_a_version_under_three_days_old_fails(tmp_path):
+@pytest.mark.parametrize("npm", [11, 12])
+def test_a_refresh_that_lowers_a_version_under_three_days_old_fails(tmp_path, npm):
     _refresh(tmp_path, {"left": "1.2.3", "right": "4.0.0"}, {"left": "1.2.2", "right": "4.1.0"})
-    _published(tmp_path, "left", {"1.2.2": OLD, "1.2.3": YOUNG})
+    _published(tmp_path, "left", {"1.2.2": OLD, "1.2.3": YOUNG}, npm=npm)
     run = _act(tmp_path)
     assert (run.returncode, run.stdout.splitlines()) == (1, [
         "::error::package-lock.json: left 1.2.3 -> 1.2.2. 1.2.3 was published on 2031-05-10 04:00 UTC, less than 3 days and one hour before "
@@ -159,9 +161,10 @@ def test_a_refresh_that_lowers_a_version_under_three_days_old_fails(tmp_path):
     assert _calls(tmp_path) == ["left"]
 
 
-def test_a_lowered_version_that_was_old_enough_passes(tmp_path):
+@pytest.mark.parametrize("npm", [11, 12])
+def test_a_lowered_version_that_was_old_enough_passes(tmp_path, npm):
     _refresh(tmp_path, {"left": "1.2.3"}, {"left": "1.2.2"})
-    _published(tmp_path, "left", {"1.2.3": OLD})
+    _published(tmp_path, "left", {"1.2.3": OLD}, npm=npm)
     run = _act(tmp_path)
     assert (run.returncode, run.stdout, _calls(tmp_path)) == (0, "", ["left"])
 
@@ -312,6 +315,8 @@ def test_days_that_is_no_number_fails(tmp_path):
     pytest.param({"times": {"1.2.2": OLD}}, id="no date for the version"),
     pytest.param({"out": ""}, id="no answer at all"),
     pytest.param({"out": json.dumps(["1.2.2", "1.2.3"])}, id="a list of versions with no dates"),
+    pytest.param({"out": json.dumps(["1.2.2"])}, id="a list of one version with no dates"),
+    pytest.param({"times": {"1.2.2": OLD}, "npm": 12}, id="no date for the version, from npm 12"),
     pytest.param({"out": json.dumps({"time": {"1.2.3": "soon"}, "versions": ["1.2.2", "1.2.3"]})}, id="a date that names no time"),
 ])
 def test_a_version_the_registry_cannot_date_passes_with_a_warning(tmp_path, answer):
@@ -322,9 +327,10 @@ def test_a_version_the_registry_cannot_date_passes_with_a_warning(tmp_path, answ
                                                "so the guard does not judge this one.\n")
 
 
-def test_a_version_the_registry_no_longer_has_passes_with_a_notice(tmp_path):
+@pytest.mark.parametrize("npm", [11, 12])
+def test_a_version_the_registry_no_longer_has_passes_with_a_notice(tmp_path, npm):
     _refresh(tmp_path, {"left": "1.2.3"}, {"left": "1.2.2"})
-    _published(tmp_path, "left", {"1.2.2": OLD, "1.2.3": YOUNG}, gone=["1.2.3"])
+    _published(tmp_path, "left", {"1.2.2": OLD, "1.2.3": YOUNG}, gone=["1.2.3"], npm=npm)
     run = _act(tmp_path)
     assert (run.returncode, run.stdout) == (0, "::notice::package-lock.json: left 1.2.3 -> 1.2.2. The registry no longer has 1.2.3, "
                                                "so the guard does not judge this one.\n")
@@ -347,6 +353,21 @@ def test_a_date_that_cannot_be_read_fails_after_three_tries(tmp_path, monkeypatc
     _published(tmp_path, "left", code=1, **{"out": "", **answer})
     code, said, pauses = _act_without_waiting(tmp_path, monkeypatch, capsys)
     stop = f"Could not read when left was published, so the guard cannot judge this pull request. Run the job again. ({reason})"
+    assert (code, pauses, _calls(tmp_path)) == (1, [5, 15], ["left"] * 3)
+    assert said == [f"::notice::{stop} (the next try is in 5 seconds)", f"::notice::{stop} (the next try is in 15 seconds)", f"::error::{stop}"]
+
+
+@pytest.mark.parametrize("out", [
+    pytest.param(json.dumps({"left@1.2.3": {"time": {"1.2.3": "2031-05-10T04:00:00.000Z"}, "versions": ["1.2.3"]}}), id="a map with no dates of its own"),
+    pytest.param(json.dumps([{"time": {}, "versions": []}, {"time": {}, "versions": []}]), id="a list of two maps"),
+    pytest.param(json.dumps("1.2.3"), id="one text"),
+    pytest.param("synthetic words " * 20, id="words that are no JSON: the first 200 characters"),
+])
+def test_an_answer_the_guard_does_not_know_fails_after_three_tries(tmp_path, monkeypatch, capsys, out):
+    _refresh(tmp_path, {"left": "1.2.3"}, {"left": "1.2.2"})
+    _published(tmp_path, "left", out=out + "\n")
+    code, said, pauses = _act_without_waiting(tmp_path, monkeypatch, capsys)
+    stop = f"npm printed an answer for left that the guard does not know, so it cannot judge this pull request: {out[:200]}"
     assert (code, pauses, _calls(tmp_path)) == (1, [5, 15], ["left"] * 3)
     assert said == [f"::notice::{stop} (the next try is in 5 seconds)", f"::notice::{stop} (the next try is in 15 seconds)", f"::error::{stop}"]
 
