@@ -13,14 +13,14 @@ on:
         default: 'nightly'
     outputs:
       stopped:
-        description: 'Why the job stopped, for the failure post of the caller: a clash, a commit on the default branch that neither release-please nor Renovate made, or a refusal. Empty when it did not stop by itself.'
+        description: 'Why the job stopped, for the failure post of the caller: a clash, a change made by hand on the default branch, or a refusal. Empty when it did not stop by itself.'
         value: ${{ jobs.merge.outputs.stopped }}
 
 permissions: {}
 
 jobs:
   merge:
-    # contents: moves the work branch. pull-requests: the merge when both branches have new commits. actions: approves that pull request's runs and starts the build.
+    # contents: reads the history and moves the work branch. pull-requests: the merge when both branches have new commits. actions: approves that pull request's runs and starts the build.
     permissions:
       contents: write
       pull-requests: write
@@ -30,6 +30,12 @@ jobs:
     outputs:
       stopped: ${{ steps.merge.outputs.stopped }}
     steps:
+      # The whole history, for the merges in it. Nothing of it is run.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
       - name: Bring the release into the work branch
         id: merge
         env:
@@ -81,7 +87,7 @@ jobs:
             exit 0
           fi
 
-          branch="merge-back/${tag}"
+          branch="merge-back/${tag}-${GITHUB_SHA::7}"
           title="chore: merge ${BASE} into ${WORK} after ${tag}"
           body="Brings ${tag} into \`${WORK}\`."
           body+=$'\n\n'"Still open after the release run? Then it waits for you, and that run says why. **Resolve conflicts** here, or put back on this branch what it takes out of \`${WORK}\`. Merge it with **Create a merge commit**, never squash."
@@ -102,7 +108,7 @@ jobs:
             refused="#${pr} could not be read"
             head=$(asked "${repo}/pulls/${pr}" --jq .head.sha) || return 1
             if write -X PUT "${repo}/pulls/${pr}/merge" -f merge_method=merge -f sha="$head"; then
-              # The repository may delete merged branches by itself. One left here would hide a later commit of the same release.
+              # The repository may delete merged branches by itself.
               timeout 30 gh api -X DELETE "${repo}/git/refs/heads/${branch}" >/dev/null 2>&1 || true
               return 0
             fi
@@ -125,13 +131,23 @@ jobs:
             return 1
           }
 
-          # A commit made by hand on the default branch, such as a revert, can take work out of the work branch, so a person merges it.
-          if ! own=$(asked --paginate "${repo}/compare/${WORK}...${GITHUB_SHA}?per_page=100" \
-            --jq '.commits[] | select((.parents | length) == 1 and (.author.login | IN("github-actions[bot]", "renovate[bot]") | not)) | .commit.message | split("\n")[0]'); then
+          # What a person did on the default branch, such as a revert, can take work out of the work branch, so a person merges it.
+          # That is any commit but the bots', and a merge whose content is not what git makes of its two sides: a clean promotion passes.
+          if ! commits=$(asked --paginate "${repo}/compare/${WORK}...${GITHUB_SHA}?per_page=100" \
+            --jq '.commits[] | "\(.sha) \(.parents | length) \(.author.login) \(.commit.tree.sha) \(.commit.message | split("\n")[0])"'); then
             stop "Could not compare ${WORK} with ${tag}, so ${WORK} did not get it. Re-run this job."
           fi
+          own=""
+          while read -r sha parents by tree subject; do
+            case "${parents} ${by}" in
+              " " | "1 github-actions[bot]" | "1 renovate[bot]") continue ;;
+              2\ *) [ "$(git merge-tree --write-tree "${sha}^1" "${sha}^2" | head -n 1)" != "$tree" ] || continue ;;
+            esac
+            own=$subject
+            break
+          done <<< "$commits"
           if [ -n "$own" ]; then
-            why="${tag} is not in ${WORK}, which is unchanged: ${BASE} has a commit that did not come from ${WORK} (${own%%$'\n'*})."
+            why="${tag} is not in ${WORK}, which is unchanged: ${BASE} has a change made by hand (${own})."
             open_pr || stop "${why} The pull request for it could not be opened (${refused}). Re-run this job."
             stop "${why} Check in #${pr} that it takes nothing out of ${WORK}, then merge it with a merge commit."
           fi

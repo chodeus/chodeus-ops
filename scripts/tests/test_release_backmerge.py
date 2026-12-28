@@ -12,10 +12,9 @@ from test_docker_build import NO_LIMIT, NO_SLEEP
 
 WORKFLOW = yaml.safe_load((Path(__file__).resolve().parents[2] / ".github/workflows/release-backmerge.yml").read_text())
 JOB = WORKFLOW["jobs"]["merge"]
-STEP = JOB["steps"][0]
+STEP = JOB["steps"][-1]
 # PyYAML reads the key `on` as True.
 NIGHTLY = WORKFLOW[True]["workflow_call"]["inputs"]["work_branch"]["default"]
-BRANCH = "merge-back/v1.1.0"
 BUILD = "actions/workflows/publish.yml/dispatches ref=nightly"
 
 # Answers `gh api` from $GH_STATE/o.git and $GH_STATE/state.json. As GitHub does: a move of a branch without force must keep its
@@ -70,11 +69,11 @@ if end == "git/matching-refs/tags/v":
 if part[0] == "compare":
     base, _, new = end.removeprefix("compare/").partition("...")
     base = head(base)
-    rows = [row.strip().split("\t", 2) for row in git("log", "--reverse", "--format=%an%x09%P%x09%B%x00", f"{{base}}..{{new}}").split("\0") if row.strip()]
+    rows = [row.strip().split("\t", 4) for row in git("log", "--reverse", "--format=%H%x09%an%x09%P%x09%T%x09%B%x00", f"{{base}}..{{new}}").split("\0") if row.strip()]
     status = "identical" if base == new else "behind" if inside(new, base) else "ahead" if inside(base, new) else "diverged"
     # GitHub knows no account for a commit made with an unknown address.
-    answer({{"status": status, "commits": [{{"author": None if by == "nobody" else {{"login": by}}, "parents": [{{"sha": sha}} for sha in parents.split()],
-                                           "commit": {{"message": text}}}} for by, parents, text in rows]}})
+    answer({{"status": status, "commits": [{{"author": None if by == "nobody" else {{"login": by}}, "parents": [{{"sha": one}} for one in parents.split()],
+                                           "sha": sha, "commit": {{"message": text, "tree": {{"sha": tree}}}}}} for sha, by, parents, tree, text in rows]}})
 if method == "PATCH" and end == "git/refs/heads/nightly":
     if state["refuse"] > 0:
         state["refuse"] -= 1
@@ -91,7 +90,7 @@ if method == "GET" and end == "pulls":
     answer([p for p in state["pulls"] if p["state"] == "open" and p["base"] == query["base"] and "o:" + p["head"] == query["head"]])
 if method == "POST" and end == "pulls":
     assert head(given["head"]) and head(given["base"])
-    state["pulls"].append({{"number": 7, "state": "open", "head": given["head"], "base": given["base"], "title": given["title"]}})
+    state["pulls"].append({{"number": 7 + len(state["pulls"]), "state": "open", "head": given["head"], "base": given["base"], "title": given["title"]}})
     state["waiting"][head(given["head"])] = 41
     answer(state["pulls"][-1])
 if part[0] == "pulls":
@@ -193,7 +192,7 @@ class Hub:
         env = {**os.environ, **{name: given[value] for name, value in STEP["env"].items()}, "GITHUB_REPOSITORY": "o/r",
                "GITHUB_REPOSITORY_OWNER": "o", "GITHUB_SHA": commit or self.release, "GITHUB_OUTPUT": str(self.dir / "output"),
                "GITHUB_EVENT_NAME": event, "GITHUB_REF": f"refs/heads/{branch}"}
-        done = subprocess.run(["bash", "-c", STEP["run"]], env=env, capture_output=True, text=True, check=False, timeout=300)
+        done = subprocess.run(["bash", "-c", STEP["run"]], cwd=self.tree, env=env, capture_output=True, text=True, check=False, timeout=300)
         self.said = done.stdout + done.stderr
         lines = {name: (self.dir / name).read_text().splitlines() if (self.dir / name).exists() else [] for name in ("calls", "sleeps", "output")}
         self.sleeps = lines["sleeps"]
@@ -216,8 +215,12 @@ MERGE = "PUT pulls/7/merge merge_method=merge sha={}"
 WORK = {"new.txt": "being tested\n", "app.txt": "one\ntwo\nthree\nfour\n"}
 
 
-def _opened(release, branch=BRANCH):
-    return [f"POST git/refs ref=refs/heads/{branch} sha={release}", f"POST pulls head={branch} base=nightly"]
+def _branch(release, tag="v1.1.0"):
+    return f"merge-back/{tag}-{release[:7]}"
+
+
+def _opened(release, tag="v1.1.0"):
+    return [f"POST git/refs ref=refs/heads/{_branch(release, tag)} sha={release}", f"POST pulls head={_branch(release, tag)} base=nightly"]
 
 
 def test_a_nightly_that_did_not_move_becomes_the_release_commit(hub):
@@ -231,7 +234,7 @@ def test_new_work_in_nightly_stays_and_the_release_is_added(hub):
     work = hub.push("nightly", "feat: being tested", WORK)
     before = hub.nightly()[0]
     result = hub.run()
-    assert result == (0, "", [*_opened(hub.release), MERGE.format(hub.release), f"DELETE git/refs/heads/{BRANCH}", f"POST {BUILD}"])
+    assert result == (0, "", [*_opened(hub.release), MERGE.format(hub.release), f"DELETE git/refs/heads/{_branch(hub.release)}", f"POST {BUILD}"])
     commits, files = hub.nightly()
     assert {*before, work, hub.release} <= set(commits)
     assert files == {"new.txt": "being tested", "app.txt": "one\ntwo\nthree\nfour", "version.txt": "1.1.0"}
@@ -269,21 +272,38 @@ def test_a_commit_made_by_hand_on_main_waits_for_a_person_in_a_pull_request(hub,
         hub.push("nightly", "feat: being tested", {"new.txt": "being tested\n"})
     before = hub.nightly()
     code, stopped, calls = hub.run(release)
-    assert (code, calls, hub.nightly()) == (1, _opened(release, "merge-back/v1.1.1"), before)
-    assert stopped == (f"v1.1.1 is not in nightly, which is unchanged: main has a commit that did not come from nightly ({message}). "
+    assert (code, calls, hub.nightly()) == (1, _opened(release, "v1.1.1"), before)
+    assert stopped == (f"v1.1.1 is not in nightly, which is unchanged: main has a change made by hand ({message}). "
                        "Check in #7 that it takes nothing out of nightly, then merge it with a merge commit.")
     # A re-run opens no second pull request, and says the same.
     result = hub.run(release)
     assert result == (1, stopped, [])
 
 
-def test_commits_that_came_from_nightly_by_a_promotion_do_not_stop_the_release(hub):
-    hub.push("nightly", "revert: the app", {"app.txt": "one\n"})
+def _promote(hub, *options):
     hub.git("switch", "-q", "main")
-    hub.git("merge", "-q", "--no-ff", "-m", "chore: promote nightly to main", "nightly")
+    hub.git("merge", "-q", "--no-ff", "--no-commit", *options, "nightly")
+
+
+def test_a_clean_promotion_does_not_stop_the_release(hub):
+    hub.push("nightly", "revert: the app", {"app.txt": "one\n"})
+    _promote(hub)
+    hub.commit("chore: promote nightly to main", {})
     release = hub.next_release()
     result = hub.run(release)
     assert result == (0, "", [MOVE.format(release), f"POST {BUILD}"])
+
+
+@pytest.mark.parametrize("conflict", [False, True], ids=["left out in the merge", "lost in a conflict solved by hand"])
+def test_a_promotion_that_leaves_out_work_of_nightly_waits_for_a_person(hub, conflict):
+    hub.push("nightly", "feat: being tested", {**WORK, **({"version.txt": "1.0.0-nightly\n"} if conflict else {})})
+    _promote(hub, *(["-X", "ours"] if conflict else []))
+    hub.commit("chore: promote nightly to main", {} if conflict else {"app.txt": "one\ntwo\nthree\n"})
+    release = hub.next_release()
+    before = hub.nightly()
+    code, stopped, calls = hub.run(release)
+    assert (code, calls, hub.nightly()) == (1, _opened(release, "v1.1.1"), before)
+    assert "main has a change made by hand (chore: promote nightly to main)" in stopped
 
 
 def test_a_pull_request_that_cannot_be_opened_is_named_with_the_reason(hub):
@@ -291,7 +311,7 @@ def test_a_pull_request_that_cannot_be_opened_is_named_with_the_reason(hub):
     release = hub.next_release()
     hub.set(down={"POST pulls": 1})
     result = hub.run(release)
-    assert result[:2] == (1, "v1.1.1 is not in nightly, which is unchanged: main has a commit that did not come from nightly (fix: a hotfix). "
+    assert result[:2] == (1, "v1.1.1 is not in nightly, which is unchanged: main has a change made by hand (fix: a hotfix). "
                              "The pull request for it could not be opened (Server Error (HTTP 422)). Re-run this job.")
 
 
@@ -311,15 +331,16 @@ def test_the_build_it_started_and_any_run_but_a_push_to_main_starts_no_build_aga
     assert result == (0, "", [])
 
 
-def test_a_merge_back_branch_left_by_an_earlier_cut_of_the_release_is_not_taken_for_it(hub):
+def test_a_pull_request_and_branch_left_by_an_earlier_cut_of_the_release_are_not_taken_for_it(hub):
     hub.push("nightly", "feat: being tested", WORK)
-    hub.git("push", "-q", "../o.git", f"{hub.release}:refs/heads/{BRANCH}")
-    hub.set(pulls=[{"number": 7, "state": "open", "head": BRANCH, "base": "nightly"}])
+    old = _branch(hub.release)
+    hub.git("push", "-q", "../o.git", f"{hub.release}:refs/heads/{old}")
+    hub.set(pulls=[{"number": 7, "state": "open", "head": old, "base": "nightly"}])
     again = hub.push("main", "chore(deps): a new digest", {"fix.txt": "fixed\n"}, "renovate[bot]")
     hub.git("push", "-q", "-f", "../o.git", f"{again}:refs/tags/v1.1.0")
     hub.set(checked=[hub.release, again])
     result = hub.run(again)
-    assert result[:2] == (0, "")
+    assert result == (0, "", [*_opened(again), MERGE.format(again).replace("pulls/7", "pulls/8"), f"DELETE git/refs/heads/{_branch(again)}", f"POST {BUILD}"])
     commits, files = hub.nightly()
     assert again in commits
     assert (files["fix.txt"], files["new.txt"]) == ("fixed", "being tested")
