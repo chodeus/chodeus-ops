@@ -399,12 +399,19 @@ def test_check_takes_a_placeholder_version_only_before_the_channels_first_releas
 def test_check_expect_version_takes_no_other_release_of_the_channel(fv3, capsys):
     plg, changelog = fv3
     run("migrate", "--plg", plg, "--changelog", changelog)
-    args = ("check", "--changelog", changelog, "--plg", plg, "--channel", "beta", "--branch", "beta")
-    assert run(*args, "--expect-version", "2026.08.28") == 0
+
+    def check(expected):
+        return run("check", "--changelog", changelog, "--plg", plg, "--channel", "beta", "--branch", "beta", "--expect-version", expected)
+
+    current = check("2026.08.28")
     capsys.readouterr()
-    assert run(*args, "--expect-version", "2026.08.14") == 1
-    assert "ERROR: version entity is '2026.08.28', expected '2026.08.14'" in capsys.readouterr().out
-    assert run(*args, "--expect-version", "") == 1, "an empty version is a wrong one, not a missing option"
+    earlier = check("2026.08.14")
+    said = capsys.readouterr().out
+    empty = check("")
+    assert current == 0
+    assert earlier == 1
+    assert "ERROR: version entity is '2026.08.28', expected '2026.08.14'" in said
+    assert empty == 1, "an empty version is a wrong one, not a missing option"
 
 
 def test_verify_asset_compares_md5_and_reports_download_failure(fv3, monkeypatch):
@@ -1137,11 +1144,13 @@ def test_a_build_that_leaves_the_manifest_alone_is_not_released(channels):
     channels.merge_pr("release/beta", "beta")
     before = channels.sh(channels.user, "ls-remote", "origin")
     r = channels.run_cut("beta", "beta", PACKAGE_STUB, ok=False, dry_run="false")
-    assert channels.sh(channels.user, "ls-remote", "origin") == before, "no tag and no branch may reach origin"
+    after = channels.sh(channels.user, "ls-remote", "origin")
+    assert after == before, "no tag and no branch may reach origin"
     assert "release create" not in (channels.tmp / "gh.log").read_text()
     version = re.search(r"^release version: (\S+)$", r.stdout, re.M).group(1)
     assert r.returncode == 1 and f"ERROR: version entity is '2026.09.19', expected '{version}'" in r.stdout, r.stdout + r.stderr
-    assert channels.dry_cut("beta", "beta")[0] == version, "the same release passes once the build writes the manifest"
+    retried, _, _ = channels.dry_cut("beta", "beta")
+    assert retried == version, "the same release passes once the build writes the manifest"
 
 
 def test_a_new_plugins_first_stable_promotes_its_first_beta(new_plugin):
