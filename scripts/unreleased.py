@@ -28,6 +28,8 @@ TITLES, LETTERS = 3, 90
 REPO_ONLY = re.compile("|".join((
     r"\.(?!dockerignore$|npmrc$)", r"(docs|unraid)/", r"(.*/)?(tests?|fixtures)/", r"(renovate|release-please-config)\.json$", r"(requirements-dev\.txt|ruff\.toml)$",
     r"(docker-)?compose[^/]*\.ya?ml$", r"[^/]+\.(xml|png)$", r".*\.md$", r"(.*/)?test_[^/]+$", r".*\.(test|spec)\.\w+$")))
+# A blank line or a comment of a Dockerfile; `# syntax=` and its like, and `#!`, are neither.
+SILENT = re.compile(r"\s*(#(?!!|\s*\w+\s*=).*)?$")
 QUERY = """query($owner: String!, $endCursor: String) { repositoryOwner(login: $owner) {
   repositories(first: 100, after: $endCursor, isArchived: false, ownerAffiliations: OWNER) {
     pageInfo { hasNextPage endCursor }
@@ -50,11 +52,11 @@ def released_repos(owner: str) -> list[dict[str, Any]]:
 
 
 def recipe(commit: str, dockerfile: str) -> str:
-    """The Dockerfile with each base image cut down to its line: `latest` takes a newer image of the same line with no release."""
+    """The Dockerfile without its comments and blank lines, each base image cut down to its line: `latest` takes a newer image of the same line with no release."""
     text = git("show", f"{commit}:{dockerfile}")
     for value in base_args(commit, dockerfile).values():
         text = text.replace(value, str(line(value)))
-    return text
+    return "\n".join(row for row in text.splitlines() if not SILENT.match(row))
 
 
 def needs_release(before: str, after: str) -> bool:

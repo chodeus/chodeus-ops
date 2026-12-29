@@ -27,7 +27,8 @@ jobs:
   # build of the release, which writes its version tags, is called from here.
   # latest:
   #   needs: release
-  #   if: needs.release.outputs.release_created == 'true'
+  #   # Keep the status function: a release job that failed after it cut the release must not hold back the image.
+  #   if: ${{ !cancelled() && needs.release.outputs.release_created == 'true' }}
   #   # The union of what latest.yml's jobs declare; the workflow default above has no packages: write.
   #   permissions:
   #     contents: read
