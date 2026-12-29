@@ -16,7 +16,7 @@
       "groupSlug": "app-deps"
     },
     {
-      "description": "A base image minor or patch leaves all non-major dependencies for a PR of its own and stays chore(deps), so it cuts no release. The default preset still holds a minor of the image named python for a hand merge.",
+      "description": "A base image minor or patch leaves all non-major dependencies for a PR of its own. It stays chore(deps), so it cuts no release, but for the minors in the next rule. The default preset still holds a minor of the image named python for a hand merge.",
       "matchManagers": ["dockerfile"],
       "matchUpdateTypes": ["minor", "patch"],
       "groupName": null
