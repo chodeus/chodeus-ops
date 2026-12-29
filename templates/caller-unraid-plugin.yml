@@ -27,9 +27,11 @@ permissions:
   contents: read
 
 # One release flow at a time per repo — the PR refresh and the cut both push branches.
+# actionlint rejects `queue`: a repo that lints its workflows copies the ignore from chodeus-ops' .github/actionlint.yaml.
 concurrency:
   group: plg-release
   cancel-in-progress: false
+  queue: max # the default keeps one pending run, so a beta run could drop a waiting stable release
 
 jobs:
   release:
