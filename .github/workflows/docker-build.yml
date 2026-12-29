@@ -577,7 +577,7 @@ jobs:
       - name: Ask the guard whether this build may move latest
         id: guard
         if: ${{ inputs.ref != '' && inputs.latest == 'auto' }}
-        uses: chodeus/chodeus-ops/.github/actions/release-line/guard@02de5c612be7c15d24907114b1696b1c3c554a84 # main
+        uses: chodeus/chodeus-ops/.github/actions/release-line/guard@eda158d6cae160efc35da70bb00e787f69fddfd8 # main
         with:
           image: ${{ needs.plan.outputs.image }}
           build_args: ${{ inputs.build_args }}
