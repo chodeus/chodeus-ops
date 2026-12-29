@@ -438,6 +438,8 @@ def cmd_check(a) -> int:
     # Before the channel's first release the manifest still holds its placeholder version: nothing to match yet.
     if released and not any(s.version == ents.get("version") for s in released):
         problems.append(f"version entity {ents.get('version')!r} has no matching CHANGELOG section for channel {a.channel}")
+    if a.expect_version is not None and ents.get("version") != a.expect_version:
+        problems.append(f"version entity is {ents.get('version')!r}, expected {a.expect_version!r}")
     section = log.unreleased()
     if a.require_nonempty and (section is None or not section.bullets()):
         problems.append("Unreleased section is missing or has no bullets")
@@ -553,7 +555,7 @@ def build_parser() -> argparse.ArgumentParser:
     add("check", cmd_check, **{"--changelog": dict(type=Path, required=True), "--plg": dict(type=Path, required=True),
         "--channel": dict(choices=["stable", "beta"], required=True), "--branch": dict(required=True),
         "--require-edited": dict(action="store_true"), "--require-nonempty": dict(action="store_true"),
-        "--verify-asset": dict(action="store_true")})
+        "--expect-version": dict(default=None), "--verify-asset": dict(action="store_true")})
     add("next-version", cmd_next_version, **{"--channel": dict(choices=["stable", "beta"], required=True),
         "--tz": dict(default="Australia/Perth"), "--date": dict(default=""), "--repo": dict(type=Path, default=Path("."))})
     add("merge-manifest", cmd_merge_manifest, **{"--base": dict(type=Path, required=True),

@@ -396,6 +396,17 @@ def test_check_takes_a_placeholder_version_only_before_the_channels_first_releas
     assert check("stable", "main") == 0
 
 
+def test_check_expect_version_takes_no_other_release_of_the_channel(fv3, capsys):
+    plg, changelog = fv3
+    run("migrate", "--plg", plg, "--changelog", changelog)
+    args = ("check", "--changelog", changelog, "--plg", plg, "--channel", "beta", "--branch", "beta")
+    assert run(*args, "--expect-version", "2026.08.28") == 0
+    capsys.readouterr()
+    assert run(*args, "--expect-version", "2026.08.14") == 1
+    assert "ERROR: version entity is '2026.08.28', expected '2026.08.14'" in capsys.readouterr().out
+    assert run(*args, "--expect-version", "") == 1, "an empty version is a wrong one, not a missing option"
+
+
 def test_verify_asset_compares_md5_and_reports_download_failure(fv3, monkeypatch):
     plg, changelog = fv3
     run("migrate", "--plg", plg, "--changelog", changelog)
@@ -941,13 +952,15 @@ def test_decide_stops_when_the_other_channels_lookup_fails(tmp_path, decide_repo
     assert r.returncode != 0 and "mode" not in out
 
 
-# A plugin's build command at its edge: one package in dist/, version and md5 written into the manifest.
-BUILD_STUB = """import hashlib, pathlib, re, sys
+# A plugin's build command at its edge: one package in dist/ ...
+PACKAGE_STUB = """import hashlib, pathlib, re, sys
 version = sys.argv[sys.argv.index("--version") + 1]
 pkg = pathlib.Path("dist") / f"p-{version}.txz"
 pkg.parent.mkdir(exist_ok=True)
 pkg.write_bytes(version.encode())
-plg = pathlib.Path("p.plg")
+"""
+# ... with its version and md5 written into the manifest.
+BUILD_STUB = PACKAGE_STUB + """plg = pathlib.Path("p.plg")
 text = re.sub(r'(<!ENTITY version ")[^"]*', lambda m: m.group(1) + version, plg.read_text())
 plg.write_text(re.sub(r'(<!ENTITY md5 ")[^"]*', lambda m: m.group(1) + hashlib.md5(pkg.read_bytes()).hexdigest(), text))
 """
@@ -1050,15 +1063,19 @@ class Channels:
         assert r.returncode == 0, r.stdout + r.stderr
         return r.stdout
 
-    def dry_cut(self, branch, channel):
-        """The real cut script on a branch tip as a dry run with a stub build: (version, the release commit's changelog, its manifest)."""
-        build = self.tmp / "bin" / "plugin-build"
-        build.write_text("#!/usr/bin/env python3\n" + BUILD_STUB)
-        build.chmod(0o755)
+    def run_cut(self, branch, channel, build, ok=True, dry_run="true"):
+        """The real cut script on a branch tip, with `build` as the plugin's build command."""
+        command = self.tmp / "bin" / "plugin-build"
+        command.write_text("#!/usr/bin/env python3\n" + build)
+        command.chmod(0o755)
         # the cut points origin at github.com/<repo> around the build; this keeps that URL on the local origin
         self.sh(self.work, "config", f"url.{self.origin}.insteadOf", "https://github.com/o/r.git")
-        out = self.run("plg_release_cut.sh", at=branch, CHANNEL=channel, BASE=branch, STABLE_BRANCH="main", TZ="Australia/Perth",
-                       DRY_RUN="true", GITHUB_REPOSITORY="o/r", BUILD_CMD=build.name)
+        return self.run("plg_release_cut.sh", ok=ok, at=branch, CHANNEL=channel, BASE=branch, STABLE_BRANCH="main", TZ="Australia/Perth",
+                        DRY_RUN=dry_run, GITHUB_REPOSITORY="o/r", BUILD_CMD=command.name)
+
+    def dry_cut(self, branch, channel):
+        """A dry run of the cut with a build that works: (version, the release commit's changelog, its manifest)."""
+        out = self.run_cut(branch, channel, BUILD_STUB)
         version = re.search(r"^release version: (\S+)$", out, re.M).group(1)
         assert f"dry run — would push {branch}, tag v{version}" in out
         return version, self.sh(self.work, "show", "HEAD:CHANGELOG.md"), self.sh(self.work, "show", f"HEAD:{self.PLG}")
@@ -1111,6 +1128,20 @@ def test_a_new_plugins_first_beta_goes_from_release_pr_to_cut(new_plugin):
     assert f"## {version} (beta)\n\n- fix: first fix\n- feat: first feature\n" in changelog
     assert f'<!ENTITY version "{version}">' in manifest
     assert f"<CHANGES>\n\n###{version}\n- fix: first fix\n- feat: first feature\n</CHANGES>" in manifest
+
+
+def test_a_build_that_leaves_the_manifest_alone_is_not_released(channels):
+    """The build exits 0 with a package, but the manifest still installs the release before it."""
+    channels.commit("beta", "fix: beta fix")
+    channels.run("plg_release_pr.sh", CHANNEL="beta", BASE="beta")
+    channels.merge_pr("release/beta", "beta")
+    before = channels.sh(channels.user, "ls-remote", "origin")
+    r = channels.run_cut("beta", "beta", PACKAGE_STUB, ok=False, dry_run="false")
+    assert channels.sh(channels.user, "ls-remote", "origin") == before, "no tag and no branch may reach origin"
+    assert "release create" not in (channels.tmp / "gh.log").read_text()
+    version = re.search(r"^release version: (\S+)$", r.stdout, re.M).group(1)
+    assert r.returncode == 1 and f"ERROR: version entity is '2026.09.19', expected '{version}'" in r.stdout, r.stdout + r.stderr
+    assert channels.dry_cut("beta", "beta")[0] == version, "the same release passes once the build writes the manifest"
 
 
 def test_a_new_plugins_first_stable_promotes_its_first_beta(new_plugin):

@@ -41,7 +41,8 @@ plg_git_auth
 mapfile -t txz < <(find dist -maxdepth 1 -name '*.txz' -type f)
 [ "${#txz[@]}" -eq 1 ] || { echo "::error::expected exactly one dist/*.txz, found ${#txz[@]}"; exit 1; }
 xmllint --noout "$PLG"
-$PLGR check --changelog "$CHANGELOG" --plg "$PLG" --channel "$CHANNEL" --branch "$BASE"
+# Stops a build that exited 0 without writing the manifest, which would still name the version before this one.
+$PLGR check --changelog "$CHANGELOG" --plg "$PLG" --channel "$CHANNEL" --branch "$BASE" --expect-version "$version"
 
 # Each release names the one before it on its channel and how to go back to it. Installing a lower version
 # needs "forced"; removing the plugin first would delete its settings (both remove scripts rm -rf them).
