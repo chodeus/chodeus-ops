@@ -1,6 +1,6 @@
 # Drop into .github/workflows/stale.yml of any repo.
 
-name: Stale issues & PRs
+name: Stale issues
 
 on:
   schedule:
@@ -12,9 +12,9 @@ permissions:
 
 jobs:
   stale:
-    # What stale-issues.yml declares: it labels and closes issues and PRs, and replaces its state cache.
+    # What stale-issues.yml declares: it labels and closes issues, takes an old label off an updated PR, and replaces its state cache.
     permissions:
       issues: write
       pull-requests: write
       actions: write
-    uses: chodeus/chodeus-ops/.github/workflows/stale-issues.yml@a2fa669b66391d20ccc1bc9a1257b3ed30afef43 # chodeus-ops#32
+    uses: chodeus/chodeus-ops/.github/workflows/stale-issues.yml@2d6b12ee51cf9f7e0dc45f551e127fae4eb60662 # main
