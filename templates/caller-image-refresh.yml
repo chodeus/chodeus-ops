@@ -22,6 +22,8 @@ jobs:
     # Pin to an immutable SHA, not @main: a commit to chodeus-ops main would
     # otherwise run in every consumer repo with its GITHUB_TOKEN (actions: write).
     uses: chodeus/chodeus-ops/.github/workflows/image-refresh.yml@cbd544d21103cfe854c8e0ec717ee2be4f097ad7 # main
+    # With caller-latest.yml, run this job once for each tag in a `strategy.matrix`: `image` with the tag latest and `workflow: latest.yml`,
+    # then `image` with the tag nightly and `workflow: docker-publish.yml`.
     with:
       # Must accept workflow_dispatch. A cached build must also bust the upgrade layer
       # with a per-build ARG it references, or the rebuild ships the same packages.
