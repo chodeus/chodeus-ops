@@ -82,3 +82,40 @@ jobs:
       url: ${{ needs.digest.outputs.url }}
     secrets:
       DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+
+  unreleased:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+    outputs:
+      title: ${{ steps.find.outputs.title }}
+      text: ${{ steps.find.outputs.text }}
+    steps:
+      - name: Checkout chodeus-ops
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Set up Python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: '3.15'
+
+      - name: Find the changes that wait for a release
+        id: find
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: python3 scripts/unreleased.py --owner chodeus
+
+  remind:
+    needs: unreleased
+    if: ${{ always() && (needs.unreleased.result == 'failure' || needs.unreleased.outputs.text != '') }}
+    permissions: {}
+    uses: ./.github/workflows/notify-discord.yml
+    with:
+      event_type: workflow
+      status: ${{ needs.unreleased.result == 'failure' && 'failure' || 'warning' }}
+      title: ${{ needs.unreleased.result == 'failure' && '📦 The check for changes that wait for a release failed' || needs.unreleased.outputs.title }}
+      description: ${{ needs.unreleased.result == 'failure' && 'This week nothing says whether a change waits for a release. The run has the error.' || needs.unreleased.outputs.text }}
+    secrets:
+      DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}

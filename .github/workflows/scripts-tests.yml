@@ -16,6 +16,7 @@ on:
       - '.github/workflows/unraid-plugin-test-build.yml'
       - '.github/workflows/unraid-plugin-pr-publish.yml'
       - '.github/workflows/unraid-plugin-pr-build.yml'
+      - '.github/workflows/weekly-digest.yml'
       - 'templates/**'
       - 'default.json'
       - '.github/workflows/scripts-tests.yml'

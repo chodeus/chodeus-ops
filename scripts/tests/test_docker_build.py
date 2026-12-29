@@ -38,6 +38,8 @@ INDEX = {"schemaVersion": 2, "mediaType": "application/vnd.oci.image.index.v1+js
 HANDED = {"LABELS": f"org.opencontainers.image.revision={COMMIT}"}
 OF_RUN = ["type=ref,event=branch", "type=ref,event=pr", "type=semver,pattern={{version}}", "type=semver,pattern={{major}}.{{minor}}"]
 SHA_TAG, LATEST, ON_DEFAULT = "type=sha,prefix=sha-,format=short", "type=raw,value=latest", "type=raw,value=latest,enable={{is_default_branch}}"
+# What `default_branch_tag` nightly puts in place of the branch's own rule, at that rule's priority in the action.
+NIGHTLY = "type=raw,value=nightly,priority=600"
 RELEASED = ["type=semver,pattern={{version}},value=1.2.3", "type=semver,pattern={{major}}.{{minor}},value=1.2.3"]
 # A git whose first `git.drops` calls of ls-remote fail as a dropped connection does. The sleep only writes its seconds down;
 # the timeout writes its limit down and runs the command with no limit.
@@ -76,14 +78,16 @@ def _step(step, cwd, context=None, **inputs):
     """The step's exit code, what it printed and its outputs: `env:` filled from `inputs` or their defaults, a plain value kept, any other from `context`."""
     context = context or {}
     assert set(inputs) <= set(INPUTS) and set(context) <= set(step.get("env", {}))
-    env = {}
+    known = {**{f"inputs.{name}": str(inputs.get(name, spec.get("default", ""))) for name, spec in INPUTS.items()},
+             "github.ref": context.get("REF", ""), "github.event.repository.default_branch": "main"}
+    env = {name: _worked(value, known) for name, value in WORKFLOW["env"].items()}
     for name, value in step.get("env", {}).items():
         named = re.fullmatch(r"\$\{\{ inputs\.(\w+) \}\}", value)
         env[name] = str(inputs.get(named[1], INPUTS[named[1]]["default"])) if named else context.get(name, "" if "${{" in value else value)
     out = cwd / "github-output"
     out.write_text("")
     paths = {"GITHUB_OUTPUT": str(out), "RUNNER_TEMP": str(cwd / "runner-temp")}
-    done = subprocess.run(["bash", "-c", step["run"]], cwd=cwd, env={**os.environ, **GIT_ENV, **RUNNER, **WORKFLOW["env"], **env, **paths},
+    done = subprocess.run(["bash", "-c", step["run"]], cwd=cwd, env={**os.environ, **GIT_ENV, **RUNNER, **env, **paths},
                           capture_output=True, text=True, check=False)
     return done.returncode, done.stdout.strip(), _written(out)
 
@@ -99,7 +103,7 @@ def clone(tmp_path):
 def _worked(text, known):
     """`text` with each `${{ }}` worked out by GitHub's rules for the operators of this workflow, but strings compared with their case: a name is its value in `known`, or empty."""
     def one(found):
-        code = re.sub(r"'[^']*'|[a-z_]+(?:\.[a-z_-]+)+", lambda part: part[0] if part[0][0] == "'" else repr(known.get(part[0], "")), found[1])
+        code = re.sub(r"'[^']*'|[a-z_]+(?:\.[A-Za-z_-]+)+", lambda part: part[0] if part[0][0] == "'" else repr(known.get(part[0], "")), found[1])
         value = eval(code.replace("&&", " and ").replace("||", " or "), {"__builtins__": {}, "format": lambda form, *given: form.format(*given)})
         return {True: "true", False: "false"}.get(value, value)
     return re.sub(r"\$\{\{(.+?)\}\}", one, text)
@@ -112,7 +116,7 @@ def _decide(work, at, context, release_version="", asked=None, **inputs):
     code, said, out = _step(DECIDE, work, handed, release_version=release_version if asked is None else asked, **inputs)
     rules = out.pop("rules", "").splitlines()
     # The action takes its own default rules when it is given none, so a rule is turned off, never left out.
-    assert code or len(rules) == len(OF_RUN + [SHA_TAG, LATEST] + RELEASED)
+    assert code or len(rules) == len(OF_RUN + [SHA_TAG, LATEST] + RELEASED) + bool(inputs.get("latest_alias"))
     return code, said, [rule.removesuffix(",enable=true") for rule in rules if not rule.endswith(",enable=false")], out
 
 
@@ -181,11 +185,44 @@ def test_a_build_of_the_branch_head_takes_latest_as_the_caller_gives_it(clone, l
     assert _decide(work, head, {"SHA": head}, latest=latest) == (0, "", [*OF_RUN, SHA_TAG, *rule], {"tagged": "true"})
 
 
+@pytest.mark.parametrize("named", [{}, {"default_branch_tag": "nightly", "latest_alias": "main"}], ids=["own name", "named"])
 @pytest.mark.parametrize("latest", ["auto", "true"])
-def test_a_build_of_a_commit_the_branch_has_moved_past_keeps_its_sha_tag_alone(clone, latest):
+def test_a_build_of_a_commit_the_branch_has_moved_past_keeps_its_sha_tag_alone(clone, latest, named):
     work, _, passed, head = clone
     said = f"::warning::main has moved on to {head[:7]}, so this build of {passed[:7]} skips its branch tag and latest."
-    assert _decide(work, passed, {"SHA": passed}, latest=latest) == (0, said, [SHA_TAG], {"tagged": "true"})
+    assert _decide(work, passed, {"SHA": passed}, latest=latest, **named) == (0, said, [SHA_TAG], {"tagged": "true"})
+
+
+def test_a_build_of_the_default_branch_takes_its_given_tag_in_place_of_the_branchs_name(clone):
+    work, _, _, head = clone
+    got = _decide(work, head, {"SHA": head}, latest="false", default_branch_tag="nightly")
+    assert got == (0, "", [NIGHTLY, *OF_RUN[1:], SHA_TAG], {"tagged": "true"})
+
+
+@pytest.mark.parametrize("ref", ["refs/heads/work", "refs/pull/7/merge", "refs/tags/v1.2.3"])
+def test_a_run_of_any_other_ref_does_not_take_the_tag_of_the_default_branch(clone, ref):
+    work, _, _, head = clone
+    _git(work.parent / "origin", "branch", "work", head)
+    got = _decide(work, head, {"REF": ref, "SHA": head}, latest="false", default_branch_tag="nightly")
+    assert got == (0, "", [*OF_RUN, SHA_TAG], {"tagged": "true"})
+
+
+@pytest.mark.parametrize("guard,rules", [("true", [LATEST, "type=raw,value=main"]), ("false", [])])
+def test_the_alias_of_latest_goes_where_the_guard_lets_latest_go(clone, guard, rules):
+    work, release, run, _ = clone
+    got = _decide(work, release, {"SHA": run, "GUARD": guard}, ref=release, release_version="1.2.3", latest_alias="main", default_branch_tag="nightly")
+    assert got == (0, "", [*rules, *RELEASED], {"tagged": "true"})
+
+
+@pytest.mark.parametrize("given", ["latest", "main,enable=true", "-main", "ma in", "main\n"])
+@pytest.mark.parametrize("name", ["default_branch_tag", "latest_alias"])
+def test_plan_refuses_a_second_name_that_is_no_tag_or_is_latest(tmp_path, name, given):
+    said = f"::error::default_branch_tag and latest_alias each take a tag name, and not latest: got '{given}'."
+    assert _step(PLAN, tmp_path, platforms="linux/amd64", **{name: given}) == (1, said, {})
+
+
+def test_plan_takes_a_second_name_for_the_branch_and_for_latest(tmp_path):
+    assert _step(PLAN, tmp_path, platforms="linux/amd64", default_branch_tag="nightly", latest_alias="main_2.0-x")[0] == 0
 
 
 def test_a_build_of_a_pushed_tag_is_checked_against_no_branch(clone):
@@ -484,12 +521,14 @@ def _kinds(rules):
 
 # A minor rule names a tag only where the version rule before it names one, so it never sets the label.
 def test_the_version_label_takes_the_rules_of_decide_but_the_minor_ones_in_its_order():
-    decided = _kinds(re.findall(r'echo "(type=[^"]+)"', DECIDE["run"]))
-    assert _kinds(LABELS["with"]["tags"].splitlines()) == [rule for rule in decided if "{{major}}.{{minor}}" not in rule]
+    decided = _kinds(re.findall(r'^ *echo "((?:type=|\$\{BRANCH_RULE\})[^"]+)"', DECIDE["run"], re.M))
+    asked = LABELS["with"]["tags"].replace("${{ env.BRANCH_RULE }}", "${BRANCH_RULE}")
+    assert _kinds(asked.splitlines()) == [rule for rule in decided if "{{major}}.{{minor}}" not in rule]
 
 
 @pytest.mark.parametrize("known,rules", [
     pytest.param({}, [*OF_RUN[:3], SHA_TAG], id="the run"),
+    pytest.param({"inputs.default_branch_tag": "nightly", "github.ref": "refs/heads/main"}, [NIGHTLY, *OF_RUN[1:3], SHA_TAG], id="the run, a tag for the default branch"),
     pytest.param({"inputs.latest": "true"}, [*OF_RUN[:3], SHA_TAG, LATEST], id="the run, latest true"),
     pytest.param({"steps.version.outputs.version": "1.2.3"}, [*OF_RUN[:3], SHA_TAG, RELEASED[0]], id="the run, a release"),
     pytest.param({"inputs.ref": COMMIT}, [LATEST], id="ref"),
@@ -497,7 +536,8 @@ def test_the_version_label_takes_the_rules_of_decide_but_the_minor_ones_in_its_o
 ])
 def test_the_labels_name_the_commit_of_the_checkout_and_take_the_rules_of_the_run_only_with_no_ref(known, rules):
     built = COMMIT[::-1]
-    asked = {name: _worked(value, {**known, "steps.commit.outputs.built": built, "github.sha": "f" * 40}) for name, value in LABELS["with"].items()}
+    branch = _worked(WORKFLOW["env"]["BRANCH_RULE"], {"github.event.repository.default_branch": "main", **known})
+    asked = {name: _worked(value, {**known, "env.BRANCH_RULE": branch, "steps.commit.outputs.built": built, "github.sha": "f" * 40}) for name, value in LABELS["with"].items()}
     on = [rule.removesuffix(",enable=true") for rule in asked["tags"].splitlines() if not rule.endswith(",enable=false")]
     assert (on, asked["labels"]) == (rules, f"org.opencontainers.image.revision={built}")
 

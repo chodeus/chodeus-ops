@@ -165,6 +165,14 @@ def plan() -> dict[str, str]:
             "build_args": "\n".join(f"{name}={value}" for name, value in sorted(args.items())), "build": str(build).lower()}
 
 
+def write_outputs(outputs: dict[str, str]) -> None:
+    """Add the step's outputs to its file, each between two random marks."""
+    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
+        for name, value in outputs.items():
+            mark = secrets.token_hex(16)
+            out.write(f"{name}<<{mark}\n{value}\n{mark}\n")
+
+
 def main(step: Callable[[], dict[str, str]] = plan) -> int:
     """Run a step on a full checkout: write its outputs, or report its stop as the error."""
     try:
@@ -174,10 +182,7 @@ def main(step: Callable[[], dict[str, str]] = plan) -> int:
     except Fail as stop:
         say("error", str(stop))
         return 1
-    with open(os.environ["GITHUB_OUTPUT"], "a", encoding="utf-8") as out:
-        for name, value in outputs.items():
-            mark = secrets.token_hex(16)
-            out.write(f"{name}<<{mark}\n{value}\n{mark}\n")
+    write_outputs(outputs)
     return 0
 
 
