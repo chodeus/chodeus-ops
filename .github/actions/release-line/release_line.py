@@ -13,8 +13,8 @@ from typing import Callable, TypeVar
 ARG_LINE = re.compile(r"\s*(?i:ARG)\s+([A-Z0-9_]+_IMAGE)=([^\s$\\]+)\s*$")
 FROM_LINE = re.compile(r"\s*FROM\s", re.I)
 TAG_VERSION = re.compile(r"v?(\d+)(?:\.(\d+))?[\d.]*(.*)$")
-# Images that wait for a release at a new minor version too.
-MINOR_HELD = ("python",)
+# Images that wait for a release at a new minor version too: it brings another Python.
+MINOR_HELD = ("python", "alpine")
 # Seconds before the second and the third try of a remote read.
 PAUSES = (5, 15)
 T = TypeVar("T")

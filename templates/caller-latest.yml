@@ -1,5 +1,5 @@
 # Drop into .github/workflows/latest.yml of a Docker repo whose `latest` is its newest release, built again with the base images
-# of main (one on a new major waits for the next release). The Dockerfile names each as `ARG <NAME>_IMAGE=<image>` before its first FROM.
+# of main (a new major, or a new minor of python or alpine, waits for the next release). The Dockerfile names each as `ARG <NAME>_IMAGE=<image>` before its first FROM.
 
 name: Latest
 
@@ -80,7 +80,7 @@ jobs:
 
   notify:
     needs: [line, build]
-    # Not when there was nothing to build, and not for a cancelled run.
+    # Not when there was nothing to build, and not for a run that was cancelled before its build ended.
     if: ${{ always() && (needs.line.result == 'failure' || needs.build.result == 'failure' || needs.build.result == 'success') }}
     permissions: {}
     uses: chodeus/chodeus-ops/.github/workflows/notify-discord.yml@05cc4752d8fa6e3dd74da5ba5e7e267e323b60be # main

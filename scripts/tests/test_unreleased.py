@@ -105,7 +105,8 @@ def test_a_change_of_under_a_week_is_not_posted(tmp_path, check):
     {"web/page.test.tsx": "1"}, {"web/src/test/setup.js": "1", "lib/fixtures/a.json": "1"}, {"renovate.json": "1"}, {"release-please-config.json": "1"}, {"requirements-dev.txt": "1"},
     {"test_smoke.py": "1", "ruff.toml": "1"}, {"compose.yaml": "1", "docker-compose.dev.yml": "1"}, {"app.xml": "1", "logo.png": "1", "unraid/app.xml": "1"},
     {"Dockerfile": DOCKERFILE.format(NEW, "true")}, {"Dockerfile": DOCKERFILE.format(NEW, "true"), "README.md": "1"},
-    {"quoted/Dockerfile": DOCKERFILE.format(f'"{NEW}"', "true")},
+    {"quoted/Dockerfile": DOCKERFILE.format(f'"{NEW}"', "true")}, {"Dockerfile": "# A note.\n" + DOCKERFILE.format(OLD, "true").replace("\n", "\n  # Another.\n", 1)},
+    {"Dockerfile": DOCKERFILE.format(OLD, "true") + "\n# The last line.\n"},
 ], ids=lambda files: "+".join(files))
 def test_a_change_that_no_release_has_to_bring_is_not_posted(tmp_path, check, files):
     origin, node = _repo(tmp_path)
@@ -117,8 +118,8 @@ def test_a_change_that_no_release_has_to_bring_is_not_posted(tmp_path, check, fi
 @pytest.mark.parametrize("files", [
     {"requirements.txt": "1"}, {"app/docs.py": "1", "app/latest_run.py": "1"}, {".dockerignore": "1"}, {"web/logo.png": "1"}, {"app.py": None}, {"deploy/Dockerfile": DOCKERFILE.format(OLD, "true")},
     {"Dockerfile": DOCKERFILE.format("alpine:4.0", "true")}, {"Dockerfile": DOCKERFILE.format(NEW, "false")},
-    {"Dockerfile": DOCKERFILE.format(NEW, "true"), "app.py": "1"},
-], ids=["a library", "files named much like docs and tests", "what the build leaves out", "a picture of the app", "a removed file", "a new Dockerfile", "a new major base", "a new step with a new base", "code with a new base"])
+    {"Dockerfile": DOCKERFILE.format(NEW, "true"), "app.py": "1"}, {"Dockerfile": "# syntax=docker/dockerfile:1\n" + DOCKERFILE.format(OLD, "true")},
+], ids=["a library", "files named much like docs and tests", "what the build leaves out", "a picture of the app", "a removed file", "a new Dockerfile", "a new major base", "a new step with a new base", "code with a new base", "a new Dockerfile syntax"])
 def test_a_change_that_only_a_release_brings_is_posted(tmp_path, check, files):
     origin, node = _repo(tmp_path)
     _commit(origin, "chore: a thing", files)

@@ -64,6 +64,40 @@ jobs:
           config-file: ${{ inputs.config_file }}
           manifest-file: ${{ inputs.manifest_file }}
 
+      # After the cut, since a later push can rewrite the release PR's body. A name that the notes already mention is not added again.
+      - name: Credit the contributors in the release notes
+        if: ${{ steps.release.outputs.release_created == 'true' }}
+        # Best-effort: a failure here must not fail the release job, which gates the image publish.
+        continue-on-error: true
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          OWNER: ${{ github.repository_owner }}
+          TAG: ${{ steps.release.outputs.tag_name }}
+        run: |
+          set -euo pipefail
+          # A re-run of the job finds no new release and skips this step, so a short outage is waited out here.
+          asked() {
+            local try out
+            for try in 1 2 3; do
+              if out=$(timeout 30 gh api "$@"); then printf '%s\n' "$out"; return 0; fi
+              [ "$try" -eq 3 ] || sleep 5
+            done
+            return 1
+          }
+          release=$(asked "repos/$GH_REPO/releases/tags/$TAG")
+          # GitHub's own list since the last release, one "* <title> by @<login> in <url>" line per PR; a bot's login ends in [bot].
+          pulls=$(asked -X POST "repos/$GH_REPO/releases/generate-notes" -f tag_name="$TAG" --jq .body)
+          credit=$(jq -rn --arg pulls "$pulls" --arg owner "$OWNER" --argjson release "$release" '
+            [$pulls | splits("\r?\n") | capture("^\\* .* by @(?<who>[\\w-]+) in \\S+/pull/(?<pr>[0-9]+)$")
+             | select(.who != $owner)] | group_by(.who)[] | .[0].who as $who
+            | select($release.body // "" | test("(?<!\\w)@\($who)(?![\\w/-])"; "i") | not)
+            | "- @\($who): \(map("#" + .pr) | join(", "))"')
+          if [ -z "$credit" ]; then echo "Nobody to add."; exit 0; fi
+          jq -n --arg credit "$credit" --argjson release "$release" '{body: "\($release.body // "")\n\n### Contributors\n\n\($credit)"}' > "$RUNNER_TEMP/notes.json"
+          asked -X PATCH "repos/$GH_REPO/releases/$(jq .id <<< "$release")" --input "$RUNNER_TEMP/notes.json" --silent
+          echo "$credit"
+
       # A release made with the job token raises no `release` event, so the caller's repo-events never posts it.
       # Best-effort: a failure here must not fail the release job, which gates the image publish.
       - name: Post the release to Discord

@@ -148,7 +148,8 @@ def test_the_newest_release_is_built_with_its_own_base_image_while_the_branch_ha
 @pytest.mark.parametrize("released,later,built", [
     pytest.param("alpine:3.25" + A, ["alpine:3.25" + B], "alpine:3.25" + B, id="a new digest"),
     pytest.param("alpine:3.25" + A, ["alpine:3.25" + B, "alpine:3.25" + C], "alpine:3.25" + C, id="the newest of two digests"),
-    pytest.param("alpine:3.25" + A, ["alpine:3.26" + B], "alpine:3.26" + B, id="a new minor"),
+    pytest.param("alpine:3.25" + A, ["alpine:3.26" + B], "alpine:3.25" + A, id="a new alpine minor waits"),
+    pytest.param("alpine:3.25.1" + A, ["alpine:3.25.2" + B], "alpine:3.25.2" + B, id="a new alpine patch"),
     pytest.param("alpine:3.25" + A, ["alpine:3.25" + B, "alpine:4.0" + C], "alpine:3.25" + B, id="a new major waits"),
     pytest.param("python:3.14-slim" + A, ["python:3.15-slim" + B], "python:3.14-slim" + A, id="a new python minor waits"),
     pytest.param("docker.io/library/python:3.14-slim" + A, ["docker.io/library/python:3.15-slim" + B],
