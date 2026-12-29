@@ -1,9 +1,10 @@
-name: Reusable — Stale issues & PRs
+name: Reusable — Stale issues
 
 on:
   workflow_call:
     inputs:
       days_before_stale:
+        description: 'Days without activity before an issue is marked stale. Pull requests are never marked or closed.'
         required: false
         type: number
         default: 60
@@ -30,10 +31,12 @@ jobs:
         with:
           days-before-stale: ${{ inputs.days_before_stale }}
           days-before-close: ${{ inputs.days_before_close }}
+          # Drafts and release PRs wait on purpose. Both are needed: without the second, a PR that already has the label is still closed.
+          days-before-pr-stale: -1
+          days-before-pr-close: -1
           exempt-issue-labels: ${{ inputs.exempt_labels }}
-          exempt-pr-labels: ${{ inputs.exempt_labels }}
           stale-issue-message: 'No activity in ${{ inputs.days_before_stale }} days — marking stale. Will close in ${{ inputs.days_before_close }} days unless updated.'
-          stale-pr-message: 'No activity in ${{ inputs.days_before_stale }} days — marking stale. Will close in ${{ inputs.days_before_close }} days unless updated.'
           stale-issue-label: 'stale'
+          # Never put on a PR here, only taken off one that is updated.
           stale-pr-label: 'stale'
           remove-stale-when-updated: true

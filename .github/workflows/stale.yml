@@ -1,4 +1,4 @@
-name: Stale issues & PRs
+name: Stale issues
 
 on:
   schedule:
