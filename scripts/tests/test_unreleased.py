@@ -102,7 +102,7 @@ def test_a_change_of_under_a_week_is_not_posted(tmp_path, check):
 
 @pytest.mark.parametrize("files", [
     {".github/workflows/ci.yml": "1"}, {".coderabbit.yaml": "1"}, {"docs/guide.html": "1"}, {"README.md": "1"}, {"tests/test_app.py": "1"},
-    {"web/page.test.tsx": "1"}, {"renovate.json": "1"}, {"release-please-config.json": "1"}, {"requirements-dev.txt": "1"},
+    {"web/page.test.tsx": "1"}, {"web/src/test/setup.js": "1", "lib/fixtures/a.json": "1"}, {"renovate.json": "1"}, {"release-please-config.json": "1"}, {"requirements-dev.txt": "1"},
     {"test_smoke.py": "1", "ruff.toml": "1"}, {"compose.yaml": "1", "docker-compose.dev.yml": "1"}, {"app.xml": "1", "logo.png": "1", "unraid/app.xml": "1"},
     {"Dockerfile": DOCKERFILE.format(NEW, "true")}, {"Dockerfile": DOCKERFILE.format(NEW, "true"), "README.md": "1"},
     {"quoted/Dockerfile": DOCKERFILE.format(f'"{NEW}"', "true")},

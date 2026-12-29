@@ -26,7 +26,7 @@ DAYS = 7
 TITLES, LETTERS = 3, 90
 # Files of the repository that are not part of its app.
 REPO_ONLY = re.compile("|".join((
-    r"\.(?!dockerignore$|npmrc$)", r"(docs|tests?|unraid)/", r"(renovate|release-please-config)\.json$", r"(requirements-dev\.txt|ruff\.toml)$",
+    r"\.(?!dockerignore$|npmrc$)", r"(docs|unraid)/", r"(.*/)?(tests?|fixtures)/", r"(renovate|release-please-config)\.json$", r"(requirements-dev\.txt|ruff\.toml)$",
     r"(docker-)?compose[^/]*\.ya?ml$", r"[^/]+\.(xml|png)$", r".*\.md$", r"(.*/)?test_[^/]+$", r".*\.(test|spec)\.\w+$")))
 QUERY = """query($owner: String!, $endCursor: String) { repositoryOwner(login: $owner) {
   repositories(first: 100, after: $endCursor, isArchived: false, ownerAffiliations: OWNER) {
